@@ -34,3 +34,28 @@ outreach, or ask Claude to schedule a daily visit.
 ## Free-tier Gemini key caveat
 Keys on the free tier (no billing) have low limits (Gemini 3.8 Flash: 5 requests a minute, 20 a day)
 and Google may use the prompts to improve its products. Use a paid key for real students' papers.
+
+## Overnight (economy) packs
+Tutor codes listed in `OVERNIGHT_CODES` get a "Queue for tonight" button instead of instant marking.
+Papers are stored encrypted in the database, sent to Gemini's Batch API (half price) at 9:30 PM
+Sri Lanka time by GitHub Actions, and deleted as soon as the reports are saved. Tutors download the
+reports from "Your overnight batches" the next morning.
+
+One-time setup (Ashan):
+1. **Paid Eskwela key** (its own billing account; Batch API is not available on free keys).
+2. **Supabase** (free): create a project, copy the Session pooler connection string.
+3. **Passphrase**: any long phrase (12+ characters). Keep it safe: without it queued papers can't be read.
+4. **Streamlit Secrets**, add:
+   ```toml
+   DATABASE_URL = "postgresql://...supabase connection string..."
+   ENCRYPTION_PASSPHRASE = "your long phrase"
+   OVERNIGHT_CODES = "ECO_TUTOR1,ECO_TUTOR2"
+   ```
+   and replace GEMINI_API_KEY with the paid key.
+5. **GitHub** > repo Settings > Secrets and variables > Actions > New repository secret:
+   `GEMINI_API_KEY`, `DATABASE_URL`, `ENCRYPTION_PASSPHRASE` (same values as above).
+6. The workflow `.github/workflows/nightly.yml` must be on the default branch for the schedule to run:
+   merge `ui-refresh-dec26` into `main` (or set it as the default branch). Test once from the
+   Actions tab with "Run workflow".
+
+Economy pack size: 150 papers = `CODE:8250000` in TUTOR_QUOTAS (55,000 tokens a paper).

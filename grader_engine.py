@@ -222,62 +222,54 @@ def grade_submission(student_file_path, scheme_file_path, report_template_path=N
             except Exception:
                 pass
     
-    # 5. Parsing + Python Markdown Compilation
+    tokens = getattr(getattr(response, "usage_metadata", None), "total_token_count", 0) or 0
+    return parse_model_output(response.text or "", tokens, max_score_override)
+
+
+def build_contents_from_bytes(paper_bytes, scheme_bytes, style_bytes=None, max_score_override=0):
+    """Same request as grade_submission, built from raw PDF bytes (used by the overnight batch)."""
+    parts = [types.Part.from_bytes(data=paper_bytes, mime_type="application/pdf"),
+             types.Part.from_bytes(data=scheme_bytes, mime_type="application/pdf")]
+    if style_bytes:
+        parts.append(types.Part.from_bytes(data=style_bytes, mime_type="application/pdf"))
+    return parts + [build_prompt(max_score_override, has_style=bool(style_bytes))]
+
+
+def parse_model_output(raw_text, tokens=0, max_score_override=0):
+    """Turn the model's JSON into (score, report_text, tokens). Scores are added up here, not by the AI."""
     try:
-        text = response.text.strip()
-        
-        # Clean up any accidental markdown code blocks from the AI
+        text = (raw_text or "").strip()
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
-        # Fall back to the outermost {...} if the model added stray text
         if not text.startswith("{") and "{" in text:
             text = text[text.index("{"): text.rindex("}") + 1]
-
         data = json.loads(text.strip())
-        # Never trust the model to stay within max marks
         for q in data.get("questions", []):
             q["score"] = max(0.0, min(_num(q.get("score")), _num(q.get("max")) or _num(q.get("score"))))
-        
-        # A. MATH CHECK
-        calculated_score = sum(_num(q.get('score')) for q in data.get('questions', []))
-        
-        # B. DENOMINATOR CHECK 
-        # (Note: Assuming this avoids the double-counting issue previously fixed for parent/child questions)
+        calculated_score = sum(_num(q.get("score")) for q in data.get("questions", []))
         if int(max_score_override) > 0:
             final_max = int(max_score_override)
         else:
-            final_max = sum(_num(q.get('max')) for q in data.get('questions', []))
+            final_max = sum(_num(q.get("max")) for q in data.get("questions", []))
 
-        # C. PYTHON-GENERATED READABLE REPORT
         student_name = data.get("student_name", "Unknown Student")
-        
-        report_lines = [
-            f"**Student Name:** {student_name}",
-            "\n### Detailed Question Breakdown"
-        ]
-        
+        report_lines = [f"**Student Name:** {student_name}", "\n### Detailed Question Breakdown"]
         for q in data.get("questions", []):
-            label = str(q.get('q', '?')).strip()
+            label = str(q.get("q", "?")).strip()
             if not label.upper().startswith("Q"):
                 label = "Q" + label
             report_lines.append(f"\n**{label}**")
             report_lines.append(f"Status: {q.get('status', 'N/A')}")
             report_lines.append(f"Score: {_fmt(q.get('score'))} / {_fmt(q.get('max'))}")
             report_lines.append(f"Feedback: {q.get('reason', '')}")
-            
         summary = data.get("summary", {})
         report_lines.append("\n### Overall Performance Summary")
         report_lines.append(f"**Strengths:**\n{summary.get('strengths', 'None noted.')}\n")
         report_lines.append(f"**Weaknesses:**\n{summary.get('weaknesses', 'None noted.')}\n")
         report_lines.append(f"**Areas for Improvement:**\n{summary.get('improvements', 'None noted.')}")
-        
-        feedback_report = "\n".join(report_lines)
-
-        final_output_text = f"**VERIFIED SCORE:** {_fmt(calculated_score)} / {_fmt(final_max)}\n\n" + feedback_report
-
-        return round(calculated_score), final_output_text, response.usage_metadata.total_token_count
-
+        final_output_text = (f"**VERIFIED SCORE:** {_fmt(calculated_score)} / {_fmt(final_max)}\n\n"
+                             + "\n".join(report_lines))
+        return round(calculated_score), final_output_text, tokens
     except Exception as e:
         print(f"JSON Parsing failed: {e}")
-        tokens = getattr(getattr(response, "usage_metadata", None), "total_token_count", 0) or 0
-        return 0, f"**Formatting Error.** Raw output:\n\n{response.text}", tokens
+        return 0, f"**Formatting Error.** Raw output:\n\n{raw_text}", tokens

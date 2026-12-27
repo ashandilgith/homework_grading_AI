@@ -34,6 +34,11 @@ except Exception:
     storage_utils = None
 
 try:
+    import overnight
+except Exception:
+    overnight = None
+
+try:
     import grader_engine
     GRADER_ERROR = None if (getattr(grader_engine, "api_key", None) or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")) else "no Gemini API key is set"
 except Exception as _e:
@@ -462,6 +467,12 @@ with st.sidebar:
             used_tokens, papers_done = get_usage(tutor_input)
             avg = (used_tokens / papers_done) if papers_done else AVG_TOKENS_PER_PAPER
             papers_left = max(int((limit - used_tokens) // max(avg, 1)), 0)
+            if overnight and overnight.is_overnight_code(tutor_input) and overnight.enabled():
+                try:
+                    papers_left = max(papers_left - overnight.queued_paper_count(tutor_input), 0)
+                except Exception:
+                    pass
+            st.session_state.papers_left = papers_left
             st.progress(min(used_tokens / limit, 1.0) if limit else 1.0)
             st.markdown(f"**About {papers_left:,} papers left**")
             st.caption(f"{papers_done:,} papers marked so far")
@@ -548,11 +559,75 @@ with tabs[0]:
         else "Add at least one student paper." if n == 0
         else f"Ready to mark {n} paper{'s' if n != 1 else ''}."
     )
+    overnight_mode = bool(overnight and is_authorized and overnight.is_overnight_code(tutor_input))
+    if overnight_mode and ready:
+        hint = (f"Economy pack: papers are marked overnight. Queue them by {overnight.CUTOFF_TEXT}; "
+                f"reports are ready by {overnight.READY_TEXT} under \"Your overnight batches\" below.")
     b1, b2 = st.columns([1, 3])
     with b1:
-        run = st.button(f"Mark {n} paper{'s' if n != 1 else ''}" if n else "Mark papers", type="primary", disabled=not ready, use_container_width=True)
+        if overnight_mode:
+            label = f"Queue {n} paper{'s' if n != 1 else ''} for tonight" if n else "Queue for tonight"
+        else:
+            label = f"Mark {n} paper{'s' if n != 1 else ''}" if n else "Mark papers"
+        run = st.button(label, type="primary", disabled=not ready, use_container_width=True)
     with b2:
         st.markdown(f'<p class="small" style="padding-top:10px">{hint}</p>', unsafe_allow_html=True)
+
+    if run and ready and overnight_mode:
+        run = False
+        if not overnight.enabled():
+            st.error("Overnight marking isn't switched on yet. " + contact_line())
+        elif n > st.session_state.get("papers_left", 0):
+            st.error(f"That's more papers than your pack has left ({st.session_state.get('papers_left', 0)}). " + contact_line())
+        else:
+            try:
+                job_id = overnight.queue_job(
+                    tutor_input, bytes(uploaded_scheme.getbuffer()),
+                    [(f.name, bytes(f.getbuffer())) for f in uploaded_files], max_score_input)
+                st.success(f"Queued {n} paper{'s' if n != 1 else ''} (batch #{job_id}). "
+                           f"Reports will be ready by {overnight.READY_TEXT}. Papers are stored encrypted "
+                           "and deleted once they are marked.")
+            except Exception as e:
+                st.error(f"Could not queue the papers: {e}")
+
+    if overnight_mode and overnight.enabled():
+        st.markdown("#### Your overnight batches")
+        try:
+            jobs_list = overnight.list_jobs(tutor_input)
+        except Exception as e:
+            jobs_list = []
+            st.caption(f"Could not load batches: {e}")
+        if not jobs_list:
+            st.caption("Nothing queued yet.")
+        labels = {"queued": "Waiting for tonight", "submitted": "Marking overnight",
+                  "done": "Ready", "failed": "Not marked"}
+        for j in jobs_list:
+            when = j["created_at"].strftime("%d %b, %I:%M %p") if j.get("created_at") else ""
+            with st.expander(f"Batch #{j['id']} · {j['n_papers']} paper(s) · {labels.get(j['status'], j['status'])} · {when}"):
+                if j.get("error"):
+                    st.caption(j["error"])
+                if j["status"] == "queued":
+                    if st.button("Cancel this batch", key=f"cancel_{j['id']}"):
+                        overnight.cancel_job(j["id"], tutor_input)
+                        st.rerun()
+                if j["status"] in ("done", "failed"):
+                    rows = overnight.job_results(j["id"], tutor_input)
+                    zbuf = io.BytesIO()
+                    csv_rows = []
+                    tmpd = tempfile.mkdtemp(prefix="eskwela_on_")
+                    with zipfile.ZipFile(zbuf, "w") as zf:
+                        for r in rows:
+                            if r["status"] != "done":
+                                csv_rows.append({"file": r["filename"], "score": "", "note": r.get("feedback") or ""})
+                                continue
+                            pdfp = create_pdf_report(r["feedback"], r["filename"], tmpd)
+                            zf.write(pdfp, os.path.basename(pdfp))
+                            nm, tot = parse_report_header(r["feedback"])
+                            csv_rows.append({"file": r["filename"], "student": nm, "score": r["score"], "total": tot})
+                    st.download_button("Download reports (ZIP)", zbuf.getvalue(),
+                                       file_name=f"eskwela_batch_{j['id']}.zip", key=f"zip_{j['id']}")
+                    st.download_button("Scores (CSV)", pd.DataFrame(csv_rows).to_csv(index=False),
+                                       file_name=f"eskwela_batch_{j['id']}.csv", key=f"csv_{j['id']}")
 
     if run and ready:
         st.session_state.results = []
