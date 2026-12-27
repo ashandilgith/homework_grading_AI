@@ -31,7 +31,18 @@ def _generate(client, contents):
             t0 = time.time()
             try:
                 print(f"[grader] {model} attempt {attempt+1}", file=sys.stderr, flush=True)
-                resp = client.models.generate_content(model=model, contents=contents)
+                budget = os.environ.get("GEMINI_THINKING_BUDGET", "2048")
+                cfg = None
+                if budget not in ("", "auto"):
+                    cfg = types.GenerateContentConfig(
+                        thinking_config=types.ThinkingConfig(thinking_budget=int(budget)))
+                try:
+                    resp = client.models.generate_content(model=model, contents=contents, config=cfg)
+                except Exception as te:
+                    if cfg is not None and "thinking" in str(te).lower():
+                        resp = client.models.generate_content(model=model, contents=contents)
+                    else:
+                        raise
                 print(f"[grader] {model} ok in {time.time()-t0:.1f}s", file=sys.stderr, flush=True)
                 LAST_MODEL_USED = model
                 return resp
