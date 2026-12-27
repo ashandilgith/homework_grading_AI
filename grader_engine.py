@@ -16,8 +16,9 @@ _configured = False
 
 def _ensure_configured():
     """Configure lazily so the UI can load (and show a clear message) without a key."""
-    global _configured
+    global _configured, api_key
     if not _configured:
+        api_key = api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         if not api_key:
             raise ValueError("API Key missing! Please set GEMINI_API_KEY in your .env file.")
         genai.configure(api_key=api_key)

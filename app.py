@@ -12,6 +12,15 @@ from fpdf import FPDF
 
 load_dotenv()
 
+# Streamlit Cloud keeps settings in st.secrets; copy top-level values into the environment
+# so every module (db_utils, grader_engine) sees them, even after a secrets edit.
+try:
+    for _k, _v in st.secrets.items():
+        if isinstance(_v, (str, int, float, bool)):
+            os.environ[_k] = str(_v)
+except Exception:
+    pass
+
 # Optional services: the app keeps working (stateless) if any of these fail.
 try:
     import db_utils
