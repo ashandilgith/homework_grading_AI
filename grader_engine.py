@@ -12,6 +12,36 @@ load_dotenv()
 # FIX 1: Safely grab the API key whether it's named GEMINI_ or GOOGLE_ in your .env
 api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
 MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
+# Tried in order when the main model is overloaded (503) or rate-limited (429)
+FALLBACK_MODELS = [m.strip() for m in os.environ.get("GEMINI_FALLBACK_MODELS", "gemini-3.5-flash-lite").split(",") if m.strip()]
+LAST_MODEL_USED = None
+_RETRYABLE = ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "500", "INTERNAL", "overloaded", "high demand")
+
+
+def _generate(client, contents):
+    """Call Gemini with retries on temporary errors, then fall back to cheaper models."""
+    global LAST_MODEL_USED
+    import sys
+    models = [os.environ.get("GEMINI_MODEL", MODEL_NAME)] + [m for m in FALLBACK_MODELS if m != MODEL_NAME]
+    last_err = None
+    for model in models:
+        for attempt, wait in enumerate((0, 5, 15)):
+            if wait:
+                time.sleep(wait)
+            t0 = time.time()
+            try:
+                print(f"[grader] {model} attempt {attempt+1}", file=sys.stderr, flush=True)
+                resp = client.models.generate_content(model=model, contents=contents)
+                print(f"[grader] {model} ok in {time.time()-t0:.1f}s", file=sys.stderr, flush=True)
+                LAST_MODEL_USED = model
+                return resp
+            except Exception as e:
+                last_err = e
+                msg = str(e)
+                print(f"[grader] {model} error after {time.time()-t0:.1f}s: {msg[:200]}", file=sys.stderr, flush=True)
+                if not any(k in msg for k in _RETRYABLE):
+                    raise
+    raise RuntimeError("Google's AI service is busy right now. Please try again in a few minutes.") from last_err
 _configured = False
 _client = None
 INLINE_LIMIT = 15 * 1024 * 1024  # send papers inline (never stored by Google) up to this total size
@@ -171,15 +201,8 @@ def grade_submission(student_file_path, scheme_file_path, report_template_path=N
     prompt = build_prompt(max_score_override, has_style=bool(report_template_path))
 
     # 4. Generate
-    import sys
-    t0 = time.time()
-    print(f"[grader] calling {MODEL_NAME} with {len(parts)} PDF part(s)", file=sys.stderr, flush=True)
     try:
-        response = client.models.generate_content(model=MODEL_NAME, contents=parts + [prompt])
-        print(f"[grader] done in {time.time()-t0:.1f}s", file=sys.stderr, flush=True)
-    except Exception as e:
-        print(f"[grader] error after {time.time()-t0:.1f}s: {type(e).__name__}: {str(e)[:300]}", file=sys.stderr, flush=True)
-        raise
+        response = _generate(client, parts + [prompt])
     finally:
         # Privacy: remove any uploaded papers from Gemini's file store right away
         for f in uploaded:
