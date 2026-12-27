@@ -1,4 +1,5 @@
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 import os
 import time
 import re
@@ -12,17 +13,22 @@ load_dotenv()
 api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
 MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
 _configured = False
+_client = None
+INLINE_LIMIT = 15 * 1024 * 1024  # send papers inline (never stored by Google) up to this total size
 
 
 def _ensure_configured():
     """Configure lazily so the UI can load (and show a clear message) without a key."""
-    global _configured, api_key
+    global _configured, api_key, _client
     if not _configured:
         api_key = api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         if not api_key:
             raise ValueError("API Key missing! Please set GEMINI_API_KEY in your .env file.")
-        genai.configure(api_key=api_key)
+        # google-genai sends the key as x-goog-api-key, which works with both AIza... and AQ.... keys
+        _client = genai.Client(api_key=api_key.strip(),
+                               http_options=types.HttpOptions(timeout=600_000))
         _configured = True
+    return _client
 
 
 def _num(x):
@@ -37,17 +43,28 @@ def _fmt(x):
     return str(int(x)) if x.is_integer() else f"{x:g}"
 
 def upload_to_gemini(path, mime_type="application/pdf"):
-    """Uploads the given file to Gemini and waits for processing."""
-    file = genai.upload_file(path, mime_type=mime_type)
-    
-    while file.state.name == "PROCESSING":
+    """Uploads a large file to the Gemini Files API and waits for processing."""
+    client = _ensure_configured()
+    file = client.files.upload(file=path, config=types.UploadFileConfig(mime_type=mime_type))
+    while file.state and file.state.name == "PROCESSING":
         time.sleep(1)
-        file = genai.get_file(file.name)
-        
-    if file.state.name == "FAILED":
+        file = client.files.get(name=file.name)
+    if file.state and file.state.name == "FAILED":
         raise ValueError(f"File {file.name} failed to process.")
-        
     return file
+
+
+def _pdf_parts(paths):
+    """Small PDFs go inline (nothing stored at Google); big ones via the Files API."""
+    total = sum(os.path.getsize(p) for p in paths)
+    if total <= INLINE_LIMIT:
+        parts = []
+        for p in paths:
+            with open(p, "rb") as fh:
+                parts.append(types.Part.from_bytes(data=fh.read(), mime_type="application/pdf"))
+        return parts, []
+    uploaded = [upload_to_gemini(p) for p in paths]
+    return uploaded, uploaded
 
 def build_prompt(max_score_override=0, has_style=False):
     """The marking instructions, shared by the app and the batch/cost tools."""
@@ -146,35 +163,21 @@ def build_prompt(max_score_override=0, has_style=False):
 def grade_submission(student_file_path, scheme_file_path, report_template_path=None, max_score_override=0):
     # 1. MODEL SELECTION
     #model = genai.GenerativeModel("gemini-2.5-pro")
-    _ensure_configured()
-    model = genai.GenerativeModel(MODEL_NAME)
+    client = _ensure_configured()
 
-    # 2. Upload Files (Directly to Gemini's free storage, bypassing your locked GCP bucket)
-    student_pdf = upload_to_gemini(student_file_path)
-    scheme_pdf = upload_to_gemini(scheme_file_path)
-    
-    files_to_send = [student_pdf, scheme_pdf]
-    
-    # --- STYLE GUIDE ---
-    if report_template_path:
-        files_to_send.append(upload_to_gemini(report_template_path))
+    # 2. Papers: student script, marking scheme, optional style sample
+    paths = [student_file_path, scheme_file_path] + ([report_template_path] if report_template_path else [])
+    parts, uploaded = _pdf_parts(paths)
     prompt = build_prompt(max_score_override, has_style=bool(report_template_path))
 
-    files_to_send.append(prompt)
-    
     # 4. Generate
-    #response = model.generate_content(files_to_send)
-    # 4. Generate (with a 10-minute extended timeout)
-    response = model.generate_content(
-        files_to_send, 
-        request_options={"timeout": 600}
-    )
-
-    # Privacy: remove the uploaded papers from Gemini's file store right away
-    for f in files_to_send:
-        if hasattr(f, "name") and not isinstance(f, str):
+    try:
+        response = client.models.generate_content(model=MODEL_NAME, contents=parts + [prompt])
+    finally:
+        # Privacy: remove any uploaded papers from Gemini's file store right away
+        for f in uploaded:
             try:
-                genai.delete_file(f.name)
+                client.files.delete(name=f.name)
             except Exception:
                 pass
     

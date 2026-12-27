@@ -35,7 +35,7 @@ except Exception:
 
 try:
     import grader_engine
-    GRADER_ERROR = None if getattr(grader_engine, "api_key", True) else "no Gemini API key is set"
+    GRADER_ERROR = None if (getattr(grader_engine, "api_key", None) or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")) else "no Gemini API key is set"
 except Exception as _e:
     grader_engine = None
     GRADER_ERROR = str(_e)
