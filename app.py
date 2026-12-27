@@ -1,319 +1,746 @@
-import streamlit as st
+import io
 import os
+import re
+import tempfile
+import zipfile
+from datetime import datetime
+
 import pandas as pd
-from fpdf import FPDF
+import streamlit as st
 from dotenv import load_dotenv
+from fpdf import FPDF
 
 load_dotenv()
-import db_utils
-import storage_utils
-import grader_engine
 
-st.set_page_config(page_title="Eskwela", layout="wide")
+# Optional services: the app keeps working (stateless) if any of these fail.
+try:
+    import db_utils
+    db_utils.init_connection_pool()
+except Exception as _db_err:  # noqa: F841
+    db_utils = None
 
-# --- CUSTOM CSS ---
-st.markdown("""
+try:
+    import storage_utils
+except Exception:
+    storage_utils = None
+
+try:
+    import grader_engine
+    GRADER_ERROR = None if getattr(grader_engine, "api_key", True) else "no Gemini API key is set"
+except Exception as _e:
+    grader_engine = None
+    GRADER_ERROR = str(_e)
+
+APP_NAME = "Eskwela"
+CONTACT_WHATSAPP = os.environ.get("CONTACT_WHATSAPP", "")  # e.g. 94771234567
+CONTACT_EMAIL = os.environ.get("CONTACT_EMAIL", "")
+AVG_TOKENS_PER_PAPER = int(os.environ.get("AVG_TOKENS_PER_PAPER", "12000"))
+
+st.set_page_config(page_title=f"{APP_NAME} | AI marking for teachers", page_icon="✅", layout="wide")
+
+# ---------------------------------------------------------------------------
+# STYLE
+# ---------------------------------------------------------------------------
+st.markdown(
+    """
 <style>
-    /* 1. Main Backgrounds */
-    .stApp { background-color: #12002F; color: #FAFAFA; }
-    
-    /* 2. Standard Text & Labels */
-    .stApp p, .stApp label, h1, h2, h3, h4, h5, h6 {
-        color: #FAFAFA !important;
-    }
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
 
-    /* 3. Tabs */
-    .stTabs [data-baseweb="tab-list"] { gap: 24px; background-color: transparent; padding-bottom: 10px; border-bottom: 3px solid #38BDF8; }
-    .stTabs [data-baseweb="tab"] { height: auto; white-space: pre-wrap; background-color: transparent !important; border-radius: 0px; border: none; color: #FCA5A5; font-size: 16px; font-weight: 600; padding: 10px 0px; }
-    .stTabs [aria-selected="true"] { background-color: transparent !important; color: #FFFFFF !important; border-bottom: 4px solid #FDE047; }
-    .stTabs [data-baseweb="tab"]:hover { color: #FFFFFF; }
+:root {
+  --ink: #1B1F3B;
+  --ink-soft: #4A4F6A;
+  --paper: #F7F5F0;
+  --card: #FFFFFF;
+  --line: #E6E2D8;
+  --accent: #F2A93B;
+  --accent-deep: #D98A12;
+  --ok: #1F9D55;
+  --part: #D97706;
+  --bad: #C2410C;
+}
 
-    /* 4. Custom Elements */
-    .stProgress > div > div > div > div { background-color: #22C55E; }
-    .howto-box { background-color: #1F1147; padding: 15px; border-radius: 10px; border-left: 6px solid #FDE047; margin-bottom: 20px; color: #E9D5FF !important; font-size: 14px; }
+html, body, [class*="css"], .stApp, .stMarkdown, button, input, textarea {
+  font-family: 'Plus Jakarta Sans', system-ui, sans-serif !important;
+}
+.stApp { background: var(--paper); color: var(--ink); }
+.block-container { padding-top: 1.6rem; max-width: 1180px; }
+h1, h2, h3, h4 { color: var(--ink) !important; letter-spacing: -0.01em; }
+p, label, li, span { color: var(--ink); }
 
-    /* 5. THE FIX: Force Dark Backgrounds on ALL inputs & uploaders */
-    div[data-baseweb="input"], 
-    div[data-baseweb="base-input"],
-    [data-testid="stFileUploadDropzone"] {
-        background-color: #1F1147 !important;
-        border: 1px solid #38BDF8 !important;
-        border-radius: 8px !important;
-    }
+/* Sidebar */
+section[data-testid="stSidebar"] { background: var(--ink); }
+section[data-testid="stSidebar"] * { color: #EDEBF5 !important; }
+section[data-testid="stSidebar"] input { color: var(--ink) !important; -webkit-text-fill-color: var(--ink) !important; background: #fff !important; }
+section[data-testid="stSidebar"] .stProgress > div > div > div > div { background: var(--accent); }
 
-    /* 6. THE FIX: Make text INSIDE inputs & uploaders white */
-    input, 
-    [data-testid="stFileUploadDropzone"] div,
-    [data-testid="stFileUploadDropzone"] span, 
-    [data-testid="stFileUploadDropzone"] small,
-    [data-testid="stFileUploadDropzone"] p {
-        color: #FAFAFA !important;
-    }
+/* Hero */
+.hero { display:flex; justify-content:space-between; align-items:flex-end; gap:24px;
+        border-bottom: 1px solid var(--line); padding-bottom: 18px; margin-bottom: 22px; }
+.hero .brand { font-size: 14px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; color: var(--accent-deep); }
+.hero h1 { font-size: 40px; line-height: 1.1; margin: 6px 0 8px 0; font-weight: 800; }
+.hero p { color: var(--ink-soft); font-size: 16px; margin: 0; max-width: 640px; }
+.hero .pill { background: var(--card); border: 1px solid var(--line); border-radius: 999px;
+              padding: 8px 14px; font-size: 13px; color: var(--ink-soft); white-space: nowrap; }
 
-    /* 7. THE FIX: Make the 'Browse files' button stand out */
-    [data-testid="stFileUploadDropzone"] button {
-        background-color: #38BDF8 !important;
-        color: #12002F !important;
-        font-weight: bold !important;
-        border: none !important;
-        border-radius: 5px !important;
-    }
+/* Step cards */
+.step { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; height: 100%; }
+.step .n { display:inline-flex; width:26px; height:26px; border-radius:50%; background: var(--ink); color:#fff;
+           align-items:center; justify-content:center; font-size:13px; font-weight:700; margin-right:8px; }
+.step b { font-size: 15px; }
+.step p { color: var(--ink-soft); font-size: 13.5px; margin: 8px 0 0 0; }
+
+/* Uploaders & inputs */
+[data-testid="stFileUploaderDropzone"], [data-testid="stFileUploadDropzone"] {
+  background: var(--card) !important; border: 1.5px dashed #CFC8B8 !important; border-radius: 12px !important; }
+[data-testid="stFileUploaderDropzone"] button, [data-testid="stFileUploadDropzone"] button {
+  background: var(--ink) !important; color: #fff !important; border: none !important; border-radius: 8px !important; }
+[data-testid="stFileUploaderDropzone"] button *, [data-testid="stFileUploadDropzone"] button * { color: #fff !important; }
+div[data-baseweb="input"], div[data-baseweb="base-input"] { background: var(--card) !important; border-radius: 8px !important; }
+
+/* Primary button */
+.stButton > button[kind="primary"], .stDownloadButton > button[kind="primary"] {
+  background: var(--accent) !important; color: var(--ink) !important; border: none !important;
+  font-weight: 700 !important; border-radius: 10px !important; padding: .6rem 1.2rem !important; }
+.stButton > button[kind="primary"]:hover { background: var(--accent-deep) !important; color: #fff !important; }
+.stButton > button[kind="primary"]:disabled { background: #E9E4D8 !important; color: #9A968C !important; }
+
+/* Tabs */
+.stTabs [data-baseweb="tab-list"] { gap: 28px; border-bottom: 1px solid var(--line); }
+.stTabs [data-baseweb="tab"] { background: transparent !important; color: var(--ink-soft); font-weight: 600; padding: 10px 0; }
+.stTabs [aria-selected="true"] { color: var(--ink) !important; }
+.stTabs [data-baseweb="tab-highlight"] { background: var(--accent) !important; height: 3px; }
+
+/* Result cards */
+.stProgress div[role="progressbar"] > div > div { background: var(--accent) !important; }
+.score-chip { display:inline-block; padding: 4px 10px; border-radius: 999px; font-weight: 700; font-size: 13px; }
+.chip-high { background: #E3F4EA; color: var(--ok); }
+.chip-mid { background: #FDF0DC; color: var(--part); }
+.chip-low { background: #FBE6DC; color: var(--bad); }
+.note { background: #FFF8EA; border: 1px solid #F5DDAE; border-radius: 12px; padding: 12px 14px; font-size: 14px; color: var(--ink); }
+.small { font-size: 12.5px; color: var(--ink-soft); }
+footer { visibility: hidden; }
+header[data-testid="stHeader"] { background: transparent; }
+[data-testid="stToolbar"] { display: none; }
+
+/* Brand mark */
+.logo { display:flex; align-items:center; gap:10px; font-weight:800; font-size:18px; color: var(--ink); letter-spacing:-.01em; }
+.logo .mark { width:32px; height:32px; border-radius:9px; background: var(--ink); display:flex; align-items:center; justify-content:center; }
+.logo .tag { font-size:11px; font-weight:700; color: var(--accent-deep); background:#FDF0DC; padding:3px 8px; border-radius:999px; letter-spacing:.04em; }
+
+/* Hero v2 */
+.hero2 { display:grid; grid-template-columns: 1.25fr 1fr; gap: 36px; align-items:center; margin: 18px 0 26px 0; }
+.hero2 h1 { font-size: 44px; line-height: 1.06; font-weight: 800; margin: 0 0 14px 0; letter-spacing:-.025em; }
+.hero2 h1 em { font-style: normal; background: linear-gradient(transparent 62%, #F8D9A0 62%); }
+.hero2 p.lead { color: var(--ink-soft); font-size: 16.5px; line-height: 1.55; margin: 0 0 16px 0; }
+.ticks { display:flex; flex-wrap:wrap; gap: 8px 18px; font-size: 13.5px; color: var(--ink-soft); }
+.ticks span::before { content: "✓"; color: var(--ok); font-weight: 800; margin-right: 6px; }
+.preview { background: var(--card); border:1px solid var(--line); border-radius: 18px; padding: 18px 20px;
+           box-shadow: 0 1px 2px rgba(27,31,59,.04), 0 18px 40px -18px rgba(27,31,59,.25); transform: rotate(.6deg); }
+.preview .top { display:flex; justify-content:space-between; align-items:center; margin-bottom: 12px; }
+.preview .who { font-weight: 700; font-size: 15px; }
+.preview .sub { font-size: 12px; color: var(--ink-soft); }
+.preview .big { font-size: 26px; font-weight: 800; }
+.qrow { display:grid; grid-template-columns: 42px 1fr 46px; gap: 10px; align-items:center; font-size: 13px; padding: 5px 0; border-top: 1px solid #F1EEE6; }
+.bar { height: 7px; background: #F1EEE6; border-radius: 99px; overflow:hidden; }
+.bar > i { display:block; height:100%; border-radius: 99px; }
+.preview .label { margin-top: 10px; font-size: 11px; color: #9A968C; text-align:right; }
+@media (max-width: 760px) { .hero2 { grid-template-columns: 1fr; } .hero2 h1 { font-size: 30px; } .preview { transform:none; } }
+
+/* Card containers (st.container(border=True)) */
+div[data-testid="stVerticalBlockBorderWrapper"],
+div[data-testid="stColumn"] div[data-testid="stVerticalBlock"]:has(> div .card-h) {
+  background: var(--card); border-color: var(--line) !important; border-radius: 16px !important;
+  box-shadow: 0 1px 2px rgba(27,31,59,.04); }
+div[data-testid="stColumn"] div[data-testid="stVerticalBlock"]:has(> div .card-h) [data-testid="stFileUploaderDropzone"] { background: #FBFAF6 !important; }
+.stTabs [role="tab"][aria-selected="true"] { box-shadow: inset 0 -3px 0 var(--accent); }
+.stTabs [role="tab"] p { font-weight: 600; }
+.card-h { display:flex; align-items:center; gap:10px; margin-bottom: 2px; }
+.card-h .n { display:inline-flex; width:26px; height:26px; border-radius:50%; background: var(--ink); color:#fff; align-items:center; justify-content:center; font-size:13px; font-weight:700; }
+.card-h b { font-size: 15.5px; }
+.card-p { color: var(--ink-soft); font-size: 13px; margin: 4px 0 6px 36px; }
+
+/* Results */
+.kpis { display:grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin: 6px 0 14px 0; }
+.kpi { background: var(--card); border:1px solid var(--line); border-radius: 14px; padding: 14px 16px; }
+.kpi .k { font-size: 12.5px; color: var(--ink-soft); font-weight: 600; }
+.kpi .v { font-size: 30px; font-weight: 800; letter-spacing: -.02em; margin-top: 2px; }
+.roster { background: var(--card); border:1px solid var(--line); border-radius: 16px; overflow:hidden; margin: 12px 0 14px 0; }
+.rrow { display:grid; grid-template-columns: 1.4fr 1fr 2fr 70px; gap: 14px; align-items:center; padding: 11px 16px; border-top: 1px solid #F1EEE6; font-size: 14px; }
+.rrow.head { border-top: none; background: #FBFAF6; font-size: 12px; font-weight: 700; color: var(--ink-soft); text-transform: uppercase; letter-spacing: .05em; }
+.rrow .nm { font-weight: 700; }
+.rrow .fl { color: var(--ink-soft); font-size: 12.5px; overflow:hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rrow .sc { font-weight: 700; text-align: right; }
+.qtable { border:1px solid var(--line); border-radius: 12px; overflow:hidden; margin: 8px 0 12px 0; background: var(--card); }
+.qt { display:grid; grid-template-columns: 56px 92px 120px 1fr; gap: 12px; align-items:center; padding: 9px 14px; border-top:1px solid #F1EEE6; font-size: 13.5px; }
+.qt.head { border-top:none; background:#FBFAF6; font-size:11.5px; font-weight:700; color: var(--ink-soft); text-transform: uppercase; letter-spacing:.05em; }
+.qt .q { font-weight: 800; }
+.qt .m { font-weight: 700; }
+.pill2 { display:inline-block; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700; }
+.p-CORRECT { background:#E3F4EA; color: var(--ok); }
+.p-PARTIAL { background:#FDF0DC; color: var(--part); }
+.p-INCORRECT { background:#FBE6DC; color: var(--bad); }
+.p-UNATTEMPTED { background:#EEF0F1; color:#6B7680; }
+.summ { display:grid; grid-template-columns: repeat(3,1fr); gap: 12px; margin-top: 4px; }
+.summ div { background:#FBFAF6; border:1px solid #F1EEE6; border-radius: 12px; padding: 12px 14px; font-size: 13.5px; color: var(--ink); }
+.summ b { display:block; font-size: 12px; text-transform: uppercase; letter-spacing:.05em; color: var(--ink-soft); margin-bottom: 4px; }
+@media (max-width: 760px) { .rrow { grid-template-columns: 1fr 70px; } .rrow .fl, .rrow .br { display:none; } .qt { grid-template-columns: 48px 70px 1fr; } .qt .why { grid-column: 1 / -1; } .summ, .kpis { grid-template-columns: 1fr; } }
+@media (max-width: 760px) {
+  .hero { flex-direction: column; align-items: flex-start; }
+  .hero h1 { font-size: 28px; }
+  .hero .pill { white-space: normal; }
+}
 </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
-st.title("Eskwela AI")
-st.subheader("Automated Homework Grading Assistant")
 
-# --- HOW TO USE GUIDE (NEW) ---
-st.markdown("""
-<div class="howto-box">
-    <b> How to Use:</b><br>
-    1. <b>Login:</b> Enter your Username in the configuration panel<br>
-    2. <b>Upload:</b> Upload your Marking Scheme (PDF) and either single or multiple Student Answer Papers (PDF).<br>
-    3. <b>Configure:</b> Set "Total Marks" (leave <b>0</b> to auto-detect from marking scheme) <br>
-    4. <b>Upload:</b> Click upload Custom Template, if you need to upload a custom report template (not essential) <br>
-    5. <b>Run:</b> Click "Run Batch Grading" to process files and download your PDF reports.<br>
-    6. <b>Limits:</b> Contact us if you need more tokens, for affordable upgrades 
-</div>
-""", unsafe_allow_html=True)
-
-# --- HELPER: USER AUTH & QUOTA ---
+# ---------------------------------------------------------------------------
+# HELPERS
+# ---------------------------------------------------------------------------
 def get_authorized_users():
-    """Parses the .env string 'user:limit,user2:limit' into a dict."""
-    raw_string = os.environ.get("TUTOR_QUOTAS", "")
+    """Parses TUTOR_QUOTAS='user:token_limit,user2:token_limit' into a dict."""
     users = {}
-    if raw_string:
-        for entry in raw_string.split(","):
-            if ":" in entry:
-                name, limit = entry.split(":")
+    for entry in os.environ.get("TUTOR_QUOTAS", "").split(","):
+        if ":" in entry:
+            name, limit = entry.split(":", 1)
+            try:
                 users[name.strip()] = int(limit.strip())
+            except ValueError:
+                pass
     return users
 
-# --- PDF GENERATOR ---
+
+def get_usage(username):
+    if not db_utils:
+        return 0, 0
+    try:
+        return db_utils.get_tutor_usage(username)
+    except Exception:
+        return 0, 0
+
+
+def contact_line():
+    bits = []
+    if CONTACT_WHATSAPP:
+        bits.append(f"[WhatsApp us](https://wa.me/{CONTACT_WHATSAPP})")
+    if CONTACT_EMAIL:
+        bits.append(f"[{CONTACT_EMAIL}](mailto:{CONTACT_EMAIL})")
+    return " · ".join(bits) if bits else "Message the Eskwela Facebook page"
+
+
+def chip(score, total):
+    pct = (score / total * 100) if total else 0
+    cls = "chip-high" if pct >= 75 else "chip-mid" if pct >= 50 else "chip-low"
+    return f'<span class="score-chip {cls}">{score:g} / {total:g} · {pct:.0f}%</span>'
+
+
+def esc(x):
+    import html
+    return html.escape(str(x))
+
+
+def bar_color(pct):
+    return "#1F9D55" if pct >= 75 else "#D97706" if pct >= 50 else "#C2410C"
+
+
+def bar(pct):
+    pct = max(0, min(100, pct))
+    return f'<div class="bar"><i style="width:{pct:.0f}%;background:{bar_color(pct)}"></i></div>'
+
+
+def parse_report_header(feedback):
+    """Pulls student name and max marks out of the engine's report text."""
+    name = re.search(r"\*\*Student Name:\*\*\s*(.+)", feedback)
+    total = re.search(r"VERIFIED SCORE:\*\*\s*([\d.]+)\s*/\s*([\d.]+)", feedback)
+    return (
+        name.group(1).strip() if name else "Unknown Student",
+        float(total.group(2)) if total else 0.0,
+    )
+
+
+# ---------------------------------------------------------------------------
+# PDF REPORT
+# ---------------------------------------------------------------------------
+INK = (27, 31, 59)
+ACCENT = (242, 169, 59)
+
+
 class AestheticReport(FPDF):
     def header(self):
-        self.set_fill_color(44, 62, 80)
-        self.rect(0, 0, 210, 25, 'F')
-        self.set_y(10)
-        self.set_font('Arial', 'B', 16)
+        self.set_fill_color(*INK)
+        self.rect(0, 0, 210, 22, "F")
+        self.set_fill_color(*ACCENT)
+        self.rect(0, 22, 210, 1.5, "F")
+        self.set_xy(12, 7)
+        self.set_font("Arial", "B", 14)
         self.set_text_color(255, 255, 255)
-        self.cell(0, 10, 'Eskwela Grading Report', 0, 0, 'C')
-        self.ln(25)
+        self.cell(0, 8, "Eskwela  |  Marking Report", 0, 0, "L")
+        self.set_font("Arial", "", 9)
+        self.set_xy(-70, 7)
+        self.cell(58, 8, datetime.now().strftime("%d %b %Y"), 0, 0, "R")
+        self.ln(22)
 
     def footer(self):
-        self.set_y(-15)
-        self.set_font('Arial', 'I', 8)
-        self.set_text_color(128, 128, 128)
-        self.cell(0, 10, f'Generated by AI - Page {self.page_no()}', 0, 0, 'C')
+        self.set_y(-14)
+        self.set_font("Arial", "I", 8)
+        self.set_text_color(130, 130, 130)
+        self.cell(0, 10, f"Marked with AI against your marking scheme. Please review before sharing.  Page {self.page_no()}", 0, 0, "C")
 
-def create_pdf_report(feedback_text, student_filename):
+
+STATUS_COLORS = {
+    "CORRECT": (31, 157, 85),
+    "PARTIAL": (217, 119, 6),
+    "INCORRECT": (194, 65, 12),
+    "UNATTEMPTED": (127, 140, 141),
+}
+
+
+def parse_questions(feedback):
+    """Returns [{q, status, score, max, reason}] from the engine's report text."""
+    rows = []
+    pattern = re.compile(
+        r"\*\*(Q[^*]+)\*\*\s*\nStatus:\s*(.+?)\s*\nScore:\s*([\d.]+)\s*/\s*([\d.]+)\s*\nFeedback:\s*(.*)"
+    )
+    for m in pattern.finditer(feedback):
+        rows.append({"q": m.group(1).strip(), "status": m.group(2).strip().upper(),
+                     "score": m.group(3), "max": m.group(4), "reason": m.group(5).strip()})
+    return rows
+
+
+def _status_color(status):
+    for key in ("UNATTEMPTED", "INCORRECT", "PARTIAL", "CORRECT"):
+        if key in status:
+            return STATUS_COLORS[key]
+    return (0, 0, 0)
+
+
+def create_pdf_report(feedback_text, student_filename, out_dir):
     pdf = AestheticReport()
     pdf.add_page()
-    pdf.set_auto_page_break(auto=True, margin=15)
-    
-    safe_text = feedback_text.encode('latin-1', 'replace').decode('latin-1')
-    lines = safe_text.split('\n')
-    
-    for line in lines:
-        line = line.strip()
-        if not line:
+    pdf.set_auto_page_break(auto=True, margin=18)
+    pdf.set_left_margin(14)
+    pdf.set_right_margin(14)
+    W = 182  # usable width
+
+    safe = feedback_text.encode("latin-1", "replace").decode("latin-1")
+    name, _ = parse_report_header(safe)
+    total = re.search(r"VERIFIED SCORE:\*\*\s*([\d.]+)\s*/\s*([\d.]+)", safe)
+    questions = parse_questions(safe)
+
+    # Score banner
+    pdf.set_fill_color(253, 240, 220)
+    pdf.set_text_color(*INK)
+    pdf.set_font("Arial", "B", 13)
+    pdf.cell(W * 0.6, 14, "  " + name, 0, 0, "L", True)
+    pdf.set_font("Arial", "B", 18)
+    if total:
+        got, out = float(total.group(1)), float(total.group(2))
+        pct = f"  ({got / out * 100:.0f}%)" if out else ""
+        pdf.cell(W * 0.4, 14, f"{total.group(1)} / {total.group(2)}{pct}  ", 0, 1, "R", True)
+    else:
+        pdf.cell(W * 0.4, 14, "", 0, 1, "R", True)
+    pdf.ln(4)
+
+    if not questions:
+        # Fallback (e.g. a formatting error): print the text as-is
+        pdf.set_font("Arial", "", 10)
+        pdf.set_text_color(50, 50, 50)
+        pdf.multi_cell(0, 5.5, safe.replace("*", ""))
+    else:
+        # Marks summary table
+        pdf.set_font("Arial", "B", 12)
+        pdf.cell(0, 8, "MARKS BY QUESTION", 0, 1, "L")
+        pdf.set_fill_color(*INK)
+        pdf.set_text_color(255, 255, 255)
+        pdf.set_font("Arial", "B", 9.5)
+        cols = [(40, "Question", "L"), (40, "Marks", "C"), (W - 80, "Result", "L")]
+        for w, h, al in cols:
+            pdf.cell(w, 7, "  " + h if al == "L" else h, 0, 0, al, True)
+        pdf.ln()
+        pdf.set_font("Arial", "", 9.5)
+        for i, q in enumerate(questions):
+            fill = i % 2 == 0
+            pdf.set_fill_color(247, 245, 240)
+            pdf.set_text_color(*INK)
+            pdf.cell(40, 6.5, "  " + q["q"], 0, 0, "L", fill)
+            pdf.set_font("Arial", "B", 9.5)
+            pdf.cell(40, 6.5, f"{q['score']} / {q['max']}", 0, 0, "C", fill)
+            pdf.set_font("Arial", "B", 9.5)
+            pdf.set_text_color(*_status_color(q["status"]))
+            pdf.cell(W - 80, 6.5, "  " + q["status"].title(), 0, 1, "L", fill)
+            pdf.set_font("Arial", "", 9.5)
+        pdf.set_draw_color(*ACCENT)
+        pdf.set_line_width(0.6)
+        pdf.line(14, pdf.get_y(), 196, pdf.get_y())
+        pdf.ln(6)
+
+        # Detailed breakdown: marks on every question header
+        pdf.set_text_color(*INK)
+        pdf.set_font("Arial", "B", 12)
+        pdf.cell(0, 8, "FEEDBACK BY QUESTION", 0, 1, "L")
+        for q in questions:
+            if pdf.get_y() > 260:
+                pdf.add_page()
             pdf.ln(2)
-            continue
-        if line.startswith("# "):
-            pdf.ln(5)
-            pdf.set_font("Arial", "B", 16)
-            pdf.set_text_color(44, 62, 80)
-            pdf.cell(0, 10, line.replace("# ", "").upper(), 0, 1, 'L')
-            pdf.set_draw_color(200, 200, 200)
-            pdf.line(10, pdf.get_y(), 200, pdf.get_y())
-            pdf.ln(2)
-        elif line.startswith("## "):
-            pdf.ln(4)
-            pdf.set_font("Arial", "B", 13)
-            pdf.set_text_color(52, 152, 219)
-            pdf.cell(0, 8, line.replace("## ", ""), 0, 1, 'L')
-        elif line.startswith("**Q") or line.startswith("Q"):
-            pdf.ln(3)
             pdf.set_font("Arial", "B", 11)
-            pdf.set_text_color(0, 0, 0)
-            pdf.cell(0, 6, line.replace("*", ""), 0, 1, 'L')
-        elif "Status:" in line:
-            pdf.set_font("Arial", "B", 10)
-            if "Correct" in line: pdf.set_text_color(39, 174, 96)
-            elif "Incorrect" in line: pdf.set_text_color(192, 57, 43)
-            elif "Partial" in line: pdf.set_text_color(211, 84, 0)
-            elif "UNATTEMPTED" in line: pdf.set_text_color(127, 140, 141)
-            else: pdf.set_text_color(0, 0, 0)
-            pdf.cell(0, 6, line.replace("*", ""), 0, 1, 'L')
-        elif "Score:" in line:
-            pdf.set_font("Arial", "B", 10)
-            pdf.set_text_color(44, 62, 80)
-            pdf.cell(0, 6, line.replace("*", ""), 0, 1, 'L')
-        else:
+            pdf.set_text_color(*INK)
+            pdf.cell(W - 60, 7, q["q"], 0, 0, "L")
+            pdf.cell(60, 7, f"{q['score']} / {q['max']} marks", 0, 1, "R")
+            pdf.set_font("Arial", "B", 9)
+            pdf.set_text_color(*_status_color(q["status"]))
+            pdf.cell(0, 5, q["status"].title(), 0, 1, "L")
             pdf.set_font("Arial", "", 10)
             pdf.set_text_color(50, 50, 50)
-            pdf.multi_cell(0, 6, line.replace("*", ""))
-            
-    report_filename = f"Report_{student_filename}.pdf"
-    pdf.output(report_filename)
-    return report_filename
+            pdf.multi_cell(0, 5.5, q["reason"].replace("*", ""))
+            pdf.set_draw_color(230, 226, 216)
+            pdf.set_line_width(0.2)
+            pdf.line(14, pdf.get_y() + 1.5, 196, pdf.get_y() + 1.5)
+            pdf.ln(3)
 
-# --- TABS LAYOUT ---
-tab1, tab2, tab3 = st.tabs(["Grading Desk", "Tutor History", "Developer Dashboard"])
-
-# ==========================
-# TAB 1: GRADING DESK
-# ==========================
-with tab1:
-    col1, col2 = st.columns([1, 2])
-    
-    # --- GET USERS FROM ENV ---
-    authorized_users = get_authorized_users()
-
-    with col1:
-        st.subheader("Configuration")
-        
-        # 1. USER VALIDATION
-        tutor_name_input = st.text_input("Tutor Username")
-        
-        # Check Access
-        is_authorized = False
-        remaining_balance = 0
-        
-        if tutor_name_input:
-            if tutor_name_input in authorized_users:
-                is_authorized = True
-                max_limit = authorized_users[tutor_name_input]
-                
-                # Fetch Usage from DB
-                try:
-                    current_usage = db_utils.get_tutor_usage(tutor_name_input)
-                except:
-                    current_usage = 0 # Default if DB fail
-                
-                remaining_balance = max_limit - current_usage
-                usage_percent = min(current_usage / max_limit, 1.0)
-                
-                # Display Usage Meter
-                st.write(f"**Credit Usage:** {current_usage:,} / {max_limit:,} Tokens")
-                st.progress(usage_percent)
-                
-                if current_usage >= max_limit:
-                    st.error("❌ Quota Exceeded. Contact Admin.")
-                    is_authorized = False # Block access
-                elif usage_percent > 0.9:
-                    st.warning("⚠️ Low Balance")
+        # Summary
+        summary = safe.split("### Overall Performance Summary", 1)
+        if len(summary) == 2:
+            pdf.ln(4)
+            pdf.set_font("Arial", "B", 12)
+            pdf.set_text_color(*INK)
+            pdf.cell(0, 8, "OVERALL", 0, 1, "L")
+            pdf.set_draw_color(*ACCENT)
+            pdf.set_line_width(0.6)
+            pdf.line(14, pdf.get_y(), 196, pdf.get_y())
+            pdf.ln(2)
+            for raw in summary[1].split("\n"):
+                line = raw.strip()
+                if not line:
+                    continue
+                if line.startswith("**") and line.endswith(":**"):
+                    pdf.ln(2)
+                    pdf.set_font("Arial", "B", 10.5)
+                    pdf.set_text_color(*INK)
+                    pdf.cell(0, 6, line.replace("*", ""), 0, 1, "L")
                 else:
-                    st.success("✅ Active Plan")
-            else:
-                st.error("🚫 User not found in system.")
+                    pdf.set_font("Arial", "", 10)
+                    pdf.set_text_color(50, 50, 50)
+                    pdf.multi_cell(0, 5.5, line.replace("*", ""))
 
-        uploaded_scheme = st.file_uploader("1. Marking Scheme (PDF)", type=["pdf"])
-        
-        st.write("**Exam Settings:**")
-        max_score_input = st.number_input("Total Marks (0 = Auto-detect)", min_value=0, value=0)
-        st.markdown("---")
-        use_custom = st.checkbox("Use Custom Template?")
-        uploaded_template = None
-        if use_custom:
-            uploaded_template = st.file_uploader("2. Report Template (PDF)", type=["pdf"])
-    
-    with col2:
-        st.subheader("Student Uploads")
-        uploaded_files = st.file_uploader("Drop student PDFs here", accept_multiple_files=True, type=["pdf"])
+    base = os.path.splitext(os.path.basename(student_filename))[0]
+    path = os.path.join(out_dir, f"Report_{base}.pdf")
+    pdf.output(path)
+    return path
 
-        # BUTTON LOGIC: Only active if Authorized AND has Files
-        if st.button("Run Batch Grading", type="primary", disabled=(not is_authorized)):
-            if not is_authorized:
-                st.error("You are not authorized to grade.")
-            elif not uploaded_files or not uploaded_scheme:
-                st.error("Please upload the Marking Scheme and Student Papers.")
+
+# ---------------------------------------------------------------------------
+# SESSION STATE
+# ---------------------------------------------------------------------------
+st.session_state.setdefault("results", [])  # list of dicts, survives download clicks
+st.session_state.setdefault("tutor", "")
+
+authorized_users = get_authorized_users()
+
+# ---------------------------------------------------------------------------
+# SIDEBAR: SIGN IN + CREDITS
+# ---------------------------------------------------------------------------
+with st.sidebar:
+    st.markdown(f"### {APP_NAME}")
+    st.caption("AI marking for tutors and schools")
+    tutor_input = st.text_input("Your tutor code", value=st.session_state.tutor, placeholder="e.g. nimali").strip()
+    st.session_state.tutor = tutor_input
+
+    is_authorized = False
+    if tutor_input:
+        if tutor_input in authorized_users:
+            limit = authorized_users[tutor_input]
+            used_tokens, papers_done = get_usage(tutor_input)
+            avg = (used_tokens / papers_done) if papers_done else AVG_TOKENS_PER_PAPER
+            papers_left = max(int((limit - used_tokens) // max(avg, 1)), 0)
+            st.progress(min(used_tokens / limit, 1.0) if limit else 1.0)
+            st.markdown(f"**About {papers_left:,} papers left**")
+            st.caption(f"{papers_done:,} papers marked so far")
+            if used_tokens >= limit:
+                st.error("Your credits have run out. Top up to keep marking.")
             else:
-                st.info("Processing... please wait.")
-                
-                with open("temp_scheme.pdf", "wb") as f:
-                    f.write(uploaded_scheme.getbuffer())
-                
-                template_path = None
-                if uploaded_template:
-                    with open("temp_template.pdf", "wb") as f:
-                        f.write(uploaded_template.getbuffer())
-                    template_path = "temp_template.pdf"
-                
-                progress_bar = st.progress(0)
-                
-                for i, student_file in enumerate(uploaded_files):
-                    with open("temp_student.pdf", "wb") as f:
-                        f.write(student_file.getbuffer())
-                    
+                is_authorized = True
+                if papers_left < 10:
+                    st.warning("Running low on credits.")
+        else:
+            st.error("We couldn't find that tutor code.")
+
+    st.markdown("---")
+    st.markdown("**Need a code or more credits?**")
+    st.markdown(contact_line())
+    st.markdown("---")
+    st.caption("Papers are sent to Google Gemini for marking and are not kept by Eskwela after your reports are made.")
+
+# ---------------------------------------------------------------------------
+# HERO
+# ---------------------------------------------------------------------------
+CHECK_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M5 12.5l4.2 4.2L19 7" stroke="#F2A93B" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+_demo_rows = [("Q1a", 4, 4), ("Q1b", 4, 6), ("Q2b", 5, 8), ("Q3b", 3, 5)]
+_rows_html = "".join(
+    f'<div class="qrow"><b>{q}</b>{bar(m / mx * 100)}<span style="text-align:right;font-weight:700">{m} / {mx}</span></div>'
+    for q, m, mx in _demo_rows
+)
+st.markdown(
+    f"""
+<div class="logo"><div class="mark">{CHECK_SVG}</div>Eskwela <span class="tag">AI MARKING</span></div>
+<div class="hero2">
+  <div>
+    <h1>Mark 100 papers tonight, <em>against your own marking scheme.</em></h1>
+    <p class="lead">Upload your marking scheme and your students' answer papers. Eskwela marks every question,
+       gives a reason for every mark, and writes a one-page report for each student. You review before sharing.</p>
+    <div class="ticks"><span>Your scheme, your marks</span><span>Typed or clearly scanned answers</span><span>A report per student</span><span>Class scores as a spreadsheet</span></div>
+  </div>
+  <div class="preview">
+    <div class="top"><div><div class="who">Sample Student A</div><div class="sub">Accounting · Unit 1 mock</div></div>
+      <div style="text-align:right"><div class="big">31 / 40</div><span class="score-chip chip-high">78%</span></div></div>
+    {_rows_html}
+    <div class="label">Sample report · invented student</div>
+  </div>
+</div>
+""",
+    unsafe_allow_html=True,
+)
+
+query = st.query_params
+show_admin = query.get("admin") == "1"
+tab_names = ["Mark papers", "My history", "How it works"] + (["Admin"] if show_admin else [])
+tabs = st.tabs(tab_names)
+
+# ===========================================================================
+# TAB: MARK PAPERS
+# ===========================================================================
+with tabs[0]:
+    if GRADER_ERROR:
+        st.markdown(f'<div class="note">Marking is offline right now ({GRADER_ERROR}). {contact_line()}</div>', unsafe_allow_html=True)
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        with st.container(border=True):
+            st.markdown('<div class="card-h"><span class="n">1</span><b>Marking scheme</b></div><div class="card-p">The PDF you mark from, with marks per question.</div>', unsafe_allow_html=True)
+            uploaded_scheme = st.file_uploader("Marking scheme (PDF)", type=["pdf"], label_visibility="collapsed")
+    with c2:
+        with st.container(border=True):
+            st.markdown('<div class="card-h"><span class="n">2</span><b>Student papers</b></div><div class="card-p">One PDF per student. Add the whole class.</div>', unsafe_allow_html=True)
+            uploaded_files = st.file_uploader("Student papers (PDF)", type=["pdf"], accept_multiple_files=True, label_visibility="collapsed")
+    with c3:
+        with st.container(border=True):
+            st.markdown('<div class="card-h"><span class="n">3</span><b>Options</b></div><div class="card-p">Leave at 0 to read total marks from the scheme.</div>', unsafe_allow_html=True)
+            max_score_input = st.number_input("Total marks", min_value=0, value=0)
+            uploaded_template = None
+            if st.checkbox("Match the tone of a sample report"):
+                uploaded_template = st.file_uploader("Sample report (PDF)", type=["pdf"])
+
+    st.write("")
+    n = len(uploaded_files or [])
+    ready = is_authorized and uploaded_scheme is not None and n > 0 and grader_engine is not None
+    hint = (
+        "Enter your tutor code in the side panel to start (on a phone, tap » at the top left)." if not is_authorized
+        else "Add the marking scheme." if uploaded_scheme is None
+        else "Add at least one student paper." if n == 0
+        else f"Ready to mark {n} paper{'s' if n != 1 else ''}."
+    )
+    b1, b2 = st.columns([1, 3])
+    with b1:
+        run = st.button(f"Mark {n} paper{'s' if n != 1 else ''}" if n else "Mark papers", type="primary", disabled=not ready, use_container_width=True)
+    with b2:
+        st.markdown(f'<p class="small" style="padding-top:10px">{hint}</p>', unsafe_allow_html=True)
+
+    if run and ready:
+        st.session_state.results = []
+        workdir = tempfile.mkdtemp(prefix="eskwela_")
+        scheme_path = os.path.join(workdir, "scheme.pdf")
+        with open(scheme_path, "wb") as f:
+            f.write(uploaded_scheme.getbuffer())
+        template_path = None
+        if uploaded_template:
+            template_path = os.path.join(workdir, "template.pdf")
+            with open(template_path, "wb") as f:
+                f.write(uploaded_template.getbuffer())
+
+        progress = st.progress(0.0, text="Starting…")
+        for i, student_file in enumerate(uploaded_files):
+            progress.progress(i / n, text=f"Marking {student_file.name} ({i + 1} of {n})…")
+            student_path = os.path.join(workdir, f"student_{i}.pdf")
+            with open(student_path, "wb") as f:
+                f.write(student_file.getbuffer())
+            row = {"file": student_file.name, "ok": False}
+            try:
+                score, feedback, tokens = grader_engine.grade_submission(
+                    student_path, scheme_path, template_path, max_score_override=max_score_input
+                )
+                name, total = parse_report_header(feedback)
+                pdf_path = create_pdf_report(feedback, student_file.name, workdir)
+                with open(pdf_path, "rb") as fh:
+                    pdf_bytes = fh.read()
+                url = ""
+                if storage_utils:
                     try:
-                        score, feedback, tokens = grader_engine.grade_submission(
-                            "temp_student.pdf", 
-                            "temp_scheme.pdf", 
-                            template_path,
-                            max_score_override=max_score_input
+                        url = storage_utils.upload_file(student_file, student_file.name)
+                    except Exception:
+                        url = ""
+                if db_utils:
+                    try:
+                        db_utils.save_grade(tutor_input, student_file.name, score, feedback, url, tokens)
+                    except Exception:
+                        pass
+                row.update(ok=True, name=name, score=float(score), total=total, feedback=feedback,
+                           pdf=pdf_bytes, pdf_name=os.path.basename(pdf_path), tokens=tokens,
+                           format_error=feedback.startswith("**Formatting Error"))
+            except Exception as e:
+                row["error"] = str(e)
+            finally:
+                try:
+                    os.remove(student_path)
+                except OSError:
+                    pass
+            st.session_state.results.append(row)
+        progress.progress(1.0, text="Done")
+        for p in (scheme_path, template_path):
+            if p and os.path.exists(p):
+                os.remove(p)
+
+    results = st.session_state.results
+    if results:
+        st.markdown("### Results")
+        good = [r for r in results if r["ok"] and not r.get("format_error")]
+        if good:
+            pcts = [(r["score"] / r["total"] * 100) if r["total"] else 0 for r in good]
+            best = max(good, key=lambda r: r["score"])
+            st.markdown(
+                f"""<div class="kpis">
+                <div class="kpi"><div class="k">Papers marked</div><div class="v">{len(good)} / {len(results)}</div></div>
+                <div class="kpi"><div class="k">Class average</div><div class="v">{sum(pcts) / len(pcts):.0f}%</div></div>
+                <div class="kpi"><div class="k">Highest</div><div class="v">{best['score']:g} <span style="font-size:15px;color:#4A4F6A;font-weight:600">/ {best['total']:g}</span></div></div>
+                </div>""",
+                unsafe_allow_html=True,
+            )
+            df = pd.DataFrame(
+                [{"Student": r["name"], "File": r["file"], "Score": r["score"], "Out of": r["total"],
+                  "%": round(p)} for r, p in zip(good, pcts)]
+            )
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                for r in good:
+                    z.writestr(r["pdf_name"], r["pdf"])
+                z.writestr("class_scores.csv", df.to_csv(index=False))
+            d1, d2, _ = st.columns([1.1, 1, 1.6])
+            d1.download_button("Download all reports (ZIP)", buf.getvalue(), "eskwela_reports.zip", "application/zip", type="primary", use_container_width=True)
+            d2.download_button("Scores spreadsheet (CSV)", df.to_csv(index=False).encode(), "class_scores.csv", "text/csv", use_container_width=True)
+            rows = "".join(
+                f'<div class="rrow"><div class="nm">{esc(r["name"])}</div><div class="fl">{esc(r["file"])}</div>'
+                f'<div class="br">{bar(p)}</div><div class="sc">{r["score"]:g} / {r["total"]:g}</div></div>'
+                for r, p in sorted(zip(good, pcts), key=lambda x: -x[1])
+            )
+            st.markdown(f'<div class="roster"><div class="rrow head"><div>Student</div><div>File</div><div>Score</div><div style="text-align:right">Marks</div></div>{rows}</div>', unsafe_allow_html=True)
+
+        for r in results:
+            if not r["ok"]:
+                st.error(f"{r['file']}: could not be marked. {r.get('error', '')}")
+                continue
+            pct = (r["score"] / r["total"] * 100) if r.get("total") else 0
+            with st.expander(f"{r['name']}  ·  {r['score']:g} / {r['total']:g}  ·  {r['file']}"):
+                if r.get("format_error"):
+                    st.warning("The AI's answer came back in an unexpected format. Try this paper again.")
+                qs = parse_questions(r["feedback"])
+                if qs:
+                    qrows = "".join(
+                        f'<div class="qt"><div class="q">{esc(q["q"])}</div><div class="m">{esc(q["score"])} / {esc(q["max"])}</div>'
+                        f'<div><span class="pill2 p-{esc(q["status"].split()[0])}">{esc(q["status"].title())}</span></div>'
+                        f'<div class="why">{esc(q["reason"])}</div></div>'
+                        for q in qs
+                    )
+                    st.markdown(f'<div class="qtable"><div class="qt head"><div>Q</div><div>Marks</div><div>Result</div><div>Why</div></div>{qrows}</div>', unsafe_allow_html=True)
+                    tail = r["feedback"].split("### Overall Performance Summary", 1)
+                    if len(tail) == 2:
+                        def grab(label):
+                            m = re.search(r"\*\*" + label + r":\*\*\s*(.*?)(?=\n\*\*|\Z)", tail[1], re.S)
+                            return esc(m.group(1).strip()) if m else ""
+                        st.markdown(
+                            f'<div class="summ"><div><b>Strengths</b>{grab("Strengths")}</div>'
+                            f'<div><b>Needs work</b>{grab("Weaknesses")}</div>'
+                            f'<div><b>Next steps</b>{grab("Areas for Improvement")}</div></div>',
+                            unsafe_allow_html=True,
                         )
-                        
-                        pdf_path = create_pdf_report(feedback, student_file.name)
-                        student_url = storage_utils.upload_file(student_file, student_file.name)
-                        
-                        db_utils.save_grade(tutor_name_input, student_file.name, score, feedback, student_url, tokens)
-                        
-                        st.success(f"✅ {student_file.name} | Score: {score} | Tokens: {tokens}")
-                        
-                        with open(pdf_path, "rb") as pdf_file:
-                            st.download_button(f"Download Report ({student_file.name})", pdf_file, file_name=pdf_path)
-                            
-                    except Exception as e:
-                        st.error(f"Failed {student_file.name}: {e}")
-                    
-                    progress_bar.progress((i+1)/len(uploaded_files))
+                else:
+                    st.markdown(r["feedback"].replace("\n", "  \n"))
+                st.download_button("Download this report (PDF)", r["pdf"], r["pdf_name"], "application/pdf", key=f"dl_{r['file']}")
 
-# ==========================
-# TAB 2: TUTOR HISTORY
-# ==========================
-with tab2:
-    st.subheader("Grading History")
-    search_user = st.text_input("Enter Username to view history:", value=tutor_name_input if tutor_name_input else "")
-    
-    if search_user:
+# ===========================================================================
+# TAB: HISTORY
+# ===========================================================================
+with tabs[1]:
+    st.markdown("### Papers you've marked")
+    if not is_authorized and not (tutor_input and tutor_input in authorized_users):
+        st.info("Enter your tutor code in the side panel to see your history.")
+    elif not db_utils:
+        st.info("History isn't switched on for this installation.")
+    else:
         try:
-            conn = db_utils.get_db_connection()
-            df = pd.read_sql(f"SELECT filename, score, tokens_used, timestamp, file_url FROM grading_logs WHERE username='{search_user}' ORDER BY timestamp DESC", conn)
-            st.dataframe(df, use_container_width=True)
-        except:
-            st.warning("No data found.")
+            hist = db_utils.get_tutor_history(tutor_input)
+            if hist.empty:
+                st.info("Nothing yet. Your marked papers will show here.")
+            else:
+                st.dataframe(hist.drop(columns=["tokens_used"], errors="ignore"), use_container_width=True, hide_index=True)
+        except Exception:
+            st.warning("History is unavailable right now.")
 
-# ==========================
-# TAB 3: DEVELOPER DASHBOARD
-# ==========================
-with tab3:
-    st.subheader("Developer Settings")
-    admin_password = st.text_input("Enter Admin Password", type="password")
-    
-    if admin_password == os.environ.get("ADMIN_PASS"):
-        st.success("Access Granted")
-        try:
-            conn = db_utils.get_db_connection()
-            total_papers = pd.read_sql("SELECT COUNT(*) FROM grading_logs", conn).iloc[0,0]
-            total_tokens = pd.read_sql("SELECT SUM(tokens_used) FROM grading_logs", conn).iloc[0,0]
-            recent_logs = pd.read_sql("SELECT id, username, filename, tokens_used, timestamp FROM grading_logs ORDER BY timestamp DESC LIMIT 10", conn)
-            
-            if total_tokens is None: total_tokens = 0
-            est_cost = (total_tokens / 1_000_000) * 0.50 
-            
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Total Papers Graded", total_papers)
-            m2.metric("Total Tokens Used", f"{total_tokens:,}")
-            m3.metric("Est. Cloud Cost", f"${est_cost:.4f}")
-            
-            st.write("### Global Recent Activity")
-            st.dataframe(recent_logs, use_container_width=True)
-            
-            st.write("### Active Quotas (.env)")
-            st.write(get_authorized_users())
-            
-        except Exception as e:
-            st.error(f"Database Error: {e}")
-    elif admin_password:
-        st.error("Incorrect Password")
+# ===========================================================================
+# TAB: HOW IT WORKS
+# ===========================================================================
+with tabs[2]:
+    a, b = st.columns(2)
+    with a:
+        st.markdown(
+            """
+#### What Eskwela does
+- Reads each answer paper, including scanned handwriting and diagrams.
+- Breaks the paper into every question and sub-question.
+- Marks each one strictly against **your** marking scheme and says why marks were given or lost.
+- Adds up the marks in code (not by the AI), so totals are always consistent.
+- Writes strengths, weak areas and next steps for each student.
+
+#### Good to know
+- Clear scans work best: one PDF per student, pages the right way up.
+- AI can misread messy handwriting. Treat each report as a first draft and check it before you share it.
+"""
+        )
+    with b:
+        st.markdown(
+            f"""
+#### Privacy
+Papers are sent to Google's Gemini service to be marked. Eskwela does not keep copies once your reports are made.
+Only the file name, score and credit use are logged so you can see your history.
+
+#### Pricing
+Credits are sold in packs of papers. {contact_line()} for current prices or a school plan.
+"""
+        )
+
+# ===========================================================================
+# TAB: ADMIN (only with ?admin=1)
+# ===========================================================================
+if show_admin:
+    with tabs[3]:
+        pw = st.text_input("Admin password", type="password")
+        if pw and pw == os.environ.get("ADMIN_PASS"):
+            if not db_utils:
+                st.warning("No database configured.")
+            else:
+                try:
+                    total_papers, total_tokens, per_user, recent = db_utils.get_admin_stats()
+                    cost_per_m = float(os.environ.get("COST_PER_M_TOKENS_USD", "0.50"))
+                    m1, m2, m3, m4 = st.columns(4)
+                    m1.metric("Papers marked", f"{total_papers:,}")
+                    m2.metric("Tokens", f"{total_tokens:,}")
+                    m3.metric("Est. AI cost", f"${total_tokens / 1e6 * cost_per_m:.2f}")
+                    m4.metric("DB backend", getattr(db_utils, "BACKEND", "?"))
+                    st.markdown("#### By tutor")
+                    st.dataframe(per_user, use_container_width=True, hide_index=True)
+                    st.markdown("#### Recent")
+                    st.dataframe(recent, use_container_width=True, hide_index=True)
+                    st.markdown("#### Quotas (from TUTOR_QUOTAS)")
+                    st.json(authorized_users)
+                except Exception as e:
+                    st.error(f"Database error: {e}")
+        elif pw:
+            st.error("Incorrect password")

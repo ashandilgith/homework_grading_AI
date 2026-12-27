@@ -1,79 +1,156 @@
+"""Database helpers for Eskwela.
+
+Picks a backend in this order, so the app can run with zero fixed cost:
+1. DATABASE_URL           - any SQLAlchemy URL, e.g. a free Supabase / Neon Postgres:
+                            postgresql+pg8000://user:pass@host:5432/dbname
+2. INSTANCE_CONNECTION_NAME - Google Cloud SQL (original setup, paid)
+3. Local SQLite file       - eskwela.db next to the app (fine for testing; resets
+                            on Streamlit Community Cloud reboots)
+"""
 import os
 import sqlalchemy
-from google.cloud.sql.connector import Connector, IPTypes
-import pg8000
 
-# Global pool variable to reuse connections
 pool = None
+BACKEND = None
+
+_SCHEMA_PG = """CREATE TABLE IF NOT EXISTS grading_logs (
+    id SERIAL PRIMARY KEY,
+    username VARCHAR(50),
+    filename VARCHAR(255),
+    score INT,
+    feedback TEXT,
+    file_url TEXT,
+    tokens_used INT DEFAULT 0,
+    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);"""
+
+_SCHEMA_SQLITE = """CREATE TABLE IF NOT EXISTS grading_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT,
+    filename TEXT,
+    score INTEGER,
+    feedback TEXT,
+    file_url TEXT,
+    tokens_used INTEGER DEFAULT 0,
+    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);"""
+
+
+def _cloud_sql_engine():
+    from google.cloud.sql.connector import Connector, IPTypes
+
+    connector = Connector()
+
+    def getconn():
+        return connector.connect(
+            os.environ["INSTANCE_CONNECTION_NAME"],
+            "pg8000",
+            user=os.environ["DB_USER"],
+            password=os.environ["DB_PASS"],
+            db=os.environ["DB_NAME"],
+            ip_type=IPTypes.PUBLIC,
+        )
+
+    return sqlalchemy.create_engine("postgresql+pg8000://", creator=getconn)
+
 
 def init_connection_pool():
-    global pool
-    if pool is None:
-        instance_connection_name = os.environ["INSTANCE_CONNECTION_NAME"]
-        db_user = os.environ["DB_USER"]
-        db_pass = os.environ["DB_PASS"]
-        db_name = os.environ["DB_NAME"]
+    global pool, BACKEND
+    if pool is not None:
+        return pool
 
-        connector = Connector()
-
-        def getconn():
-            conn = connector.connect(
-                instance_connection_name,
-                "pg8000",
-                user=db_user,
-                password=db_pass,
-                db=db_name,
-                ip_type=IPTypes.PUBLIC
-            )
-            return conn
-
+    if os.environ.get("DATABASE_URL"):
+        url = os.environ["DATABASE_URL"].strip()
+        # Supabase/Neon give postgres:// or postgresql:// URLs; use the pure-Python pg8000 driver.
+        for prefix in ("postgres://", "postgresql://"):
+            if url.startswith(prefix):
+                url = "postgresql+pg8000://" + url[len(prefix):]
+        url = url.split("?")[0]  # drop ?sslmode=require (pg8000 takes SSL via connect_args)
+        import ssl
+        local = any(h in url for h in ("@localhost", "@127.0.0.1"))
         pool = sqlalchemy.create_engine(
-            "postgresql+pg8000://",
-            creator=getconn,
-        )
+            url, pool_pre_ping=True,
+            connect_args={} if local else {"ssl_context": ssl.create_default_context()})
+        BACKEND = "postgres"
+    elif os.environ.get("INSTANCE_CONNECTION_NAME"):
+        pool = _cloud_sql_engine()
+        BACKEND = "cloudsql"
+    else:
+        path = os.environ.get("SQLITE_PATH", "eskwela.db")
+        pool = sqlalchemy.create_engine(f"sqlite:///{path}")
+        BACKEND = "sqlite"
+
+    with pool.connect() as c:
+        c.execute(sqlalchemy.text(_SCHEMA_SQLITE if BACKEND == "sqlite" else _SCHEMA_PG))
+        c.commit()
     return pool
 
-def get_db_connection():
-    if pool is None:
-        init_connection_pool()
-    return pool.connect()
 
-# --- UPDATED FUNCTION ---
+def get_db_connection():
+    return init_connection_pool().connect()
+
+
 def save_grade(tutor_name, filename, score, feedback, file_url, tokens_used=0):
-    """Saves the grading result AND the token usage."""
-    if pool is None:
-        init_connection_pool()
-    
-    with pool.connect() as db_conn:
-        # We assume the table already exists (created by reset_db.py)
-        
-        # Insert data with Tokens
-        stmt = sqlalchemy.text(
-            """INSERT INTO grading_logs 
-               (username, filename, score, feedback, file_url, tokens_used) 
-               VALUES (:u, :f, :s, :fb, :url, :tok)"""
+    """Saves the grading result and the token usage."""
+    with init_connection_pool().connect() as db_conn:
+        db_conn.execute(
+            sqlalchemy.text(
+                """INSERT INTO grading_logs
+                   (username, filename, score, feedback, file_url, tokens_used)
+                   VALUES (:u, :f, :s, :fb, :url, :tok)"""
+            ),
+            {"u": tutor_name, "f": filename, "s": score, "fb": feedback,
+             "url": file_url, "tok": tokens_used},
         )
-        db_conn.execute(stmt, parameters={
-            "u": tutor_name, 
-            "f": filename, 
-            "s": score, 
-            "fb": feedback, 
-            "url": file_url,
-            "tok": tokens_used
-        })
         db_conn.commit()
 
+
 def get_tutor_usage(username):
-    """Returns the total tokens used by a specific tutor."""
-    if pool is None:
-        init_connection_pool()
-        
-    with pool.connect() as db_conn:
-        # Sum the 'tokens_used' column for this user
-        result = db_conn.execute(sqlalchemy.text(
-            "SELECT SUM(tokens_used) FROM grading_logs WHERE username = :u"
-        ), {"u": username}).fetchone()
-        
-        # If they haven't graded anything yet, result is None -> return 0
-        total_used = result[0] if result and result[0] else 0
-        return int(total_used)
+    """Returns (total tokens used, papers graded) for a tutor."""
+    with init_connection_pool().connect() as db_conn:
+        row = db_conn.execute(
+            sqlalchemy.text(
+                "SELECT COALESCE(SUM(tokens_used), 0), COUNT(*) FROM grading_logs WHERE username = :u"
+            ),
+            {"u": username},
+        ).fetchone()
+    return int(row[0] or 0), int(row[1] or 0)
+
+
+def get_tutor_history(username, limit=200):
+    """Parameterised history query (the old version built SQL from user input)."""
+    import pandas as pd
+
+    with init_connection_pool().connect() as db_conn:
+        return pd.read_sql(
+            sqlalchemy.text(
+                "SELECT filename, score, tokens_used, timestamp FROM grading_logs "
+                "WHERE username = :u ORDER BY timestamp DESC LIMIT :n"
+            ),
+            db_conn,
+            params={"u": username, "n": limit},
+        )
+
+
+def get_admin_stats():
+    import pandas as pd
+
+    with init_connection_pool().connect() as db_conn:
+        totals = db_conn.execute(
+            sqlalchemy.text("SELECT COUNT(*), COALESCE(SUM(tokens_used), 0) FROM grading_logs")
+        ).fetchone()
+        per_user = pd.read_sql(
+            sqlalchemy.text(
+                "SELECT username, COUNT(*) AS papers, SUM(tokens_used) AS tokens, MAX(timestamp) AS last_used "
+                "FROM grading_logs GROUP BY username ORDER BY papers DESC"
+            ),
+            db_conn,
+        )
+        recent = pd.read_sql(
+            sqlalchemy.text(
+                "SELECT id, username, filename, score, tokens_used, timestamp FROM grading_logs "
+                "ORDER BY timestamp DESC LIMIT 20"
+            ),
+            db_conn,
+        )
+    return int(totals[0]), int(totals[1]), per_user, recent
