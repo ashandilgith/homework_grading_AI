@@ -26,7 +26,7 @@ def _ensure_configured():
             raise ValueError("API Key missing! Please set GEMINI_API_KEY in your .env file.")
         # google-genai sends the key as x-goog-api-key, which works with both AIza... and AQ.... keys
         _client = genai.Client(api_key=api_key.strip(),
-                               http_options=types.HttpOptions(timeout=600_000))
+                               http_options=types.HttpOptions(timeout=240_000))
         _configured = True
     return _client
 
@@ -171,8 +171,15 @@ def grade_submission(student_file_path, scheme_file_path, report_template_path=N
     prompt = build_prompt(max_score_override, has_style=bool(report_template_path))
 
     # 4. Generate
+    import sys
+    t0 = time.time()
+    print(f"[grader] calling {MODEL_NAME} with {len(parts)} PDF part(s)", file=sys.stderr, flush=True)
     try:
         response = client.models.generate_content(model=MODEL_NAME, contents=parts + [prompt])
+        print(f"[grader] done in {time.time()-t0:.1f}s", file=sys.stderr, flush=True)
+    except Exception as e:
+        print(f"[grader] error after {time.time()-t0:.1f}s: {type(e).__name__}: {str(e)[:300]}", file=sys.stderr, flush=True)
+        raise
     finally:
         # Privacy: remove any uploaded papers from Gemini's file store right away
         for f in uploaded:
