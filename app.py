@@ -488,7 +488,7 @@ st.markdown(
     <h1>Mark 100 papers tonight, <em>against your own marking scheme.</em></h1>
     <p class="lead">Upload your marking scheme and your students' answer papers. Eskwela marks every question,
        gives a reason for every mark, and writes a one-page report for each student. You review before sharing.</p>
-    <div class="ticks"><span>Your scheme, your marks</span><span>Typed or clearly scanned answers</span><span>A report per student</span><span>Class scores as a spreadsheet</span></div>
+    <div class="ticks"><span>Your scheme, your marks</span><span>Handwritten or typed answers</span><span>A report per student</span><span>Class scores as a spreadsheet</span></div>
   </div>
   <div class="preview">
     <div class="top"><div><div class="who">Sample Student A</div><div class="sub">Accounting · Unit 1 mock</div></div>
@@ -693,7 +693,7 @@ with tabs[2]:
         st.markdown(
             """
 #### What Eskwela does
-- Reads each answer paper, including scanned handwriting and diagrams.
+- Reads each answer paper, handwritten or typed, including diagrams. A clear scan or phone photo saved as PDF works well.
 - Breaks the paper into every question and sub-question.
 - Marks each one strictly against **your** marking scheme and says why marks were given or lost.
 - Adds up the marks in code (not by the AI), so totals are always consistent.
