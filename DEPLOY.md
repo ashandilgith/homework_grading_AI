@@ -13,7 +13,8 @@ Fixed cost: LKR 0. No Cloud SQL, no Cloud Storage. You pay only for Gemini token
 GEMINI_API_KEY = "paste-your-key-here"
 GEMINI_MODEL = "gemini-3.8-flash"        # or gemini-3.1-pro-preview on a paid key
 ADMIN_PASS = "choose-a-long-password"
-TUTOR_QUOTAS = "DEMO:5"                  # code:papers, comma separated, e.g. "SAMPLE01:5,TUTOR02:150"
+TUTOR_QUOTAS = "DEMO:275000"             # code:token_limit; about 55,000 tokens a paper, so 5 papers = 275000
+AVG_TOKENS_PER_PAPER = "55000"
 STORE_PAPERS = "0"                       # never keep students' papers
 # DATABASE_URL = "postgresql://user:password@host:5432/postgres"   # add before the first paid customer
 ```

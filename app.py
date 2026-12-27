@@ -34,7 +34,7 @@ except Exception as _e:
 APP_NAME = "Eskwela"
 CONTACT_WHATSAPP = os.environ.get("CONTACT_WHATSAPP", "")  # e.g. 94771234567
 CONTACT_EMAIL = os.environ.get("CONTACT_EMAIL", "")
-AVG_TOKENS_PER_PAPER = int(os.environ.get("AVG_TOKENS_PER_PAPER", "12000"))
+AVG_TOKENS_PER_PAPER = int(os.environ.get("AVG_TOKENS_PER_PAPER", "55000"))
 
 st.set_page_config(page_title=f"{APP_NAME} | AI marking for teachers", page_icon="✅", layout="wide")
 
