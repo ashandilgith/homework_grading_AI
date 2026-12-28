@@ -711,8 +711,9 @@ with st.sidebar:
         if tutor_input in authorized_users:
             limit = authorized_users[tutor_input]
             used_tokens, papers_done = get_usage(tutor_input)
-            avg = (used_tokens / papers_done) if papers_done else AVG_TOKENS_PER_PAPER
-            papers_left = max(int((limit - used_tokens) // max(avg, 1)), 0)
+            # Counted in full-paper units (AVG_TOKENS_PER_PAPER each), the same unit the Admin limits use,
+            # so a 10-paper limit shows 10. Short uploads (one question) use part of a unit.
+            papers_left = max(int((limit - used_tokens) // max(AVG_TOKENS_PER_PAPER, 1)), 0)
             if overnight and overnight.is_overnight_code(tutor_input) and overnight.enabled():
                 try:
                     papers_left = max(papers_left - overnight.queued_paper_count(tutor_input), 0)
@@ -1411,22 +1412,35 @@ if show_admin:
                                      "papers since reset": done, "tokens since reset": used,
                                      "last reset": ov.get("reset_at") or "", "disabled": bool(ov.get("disabled"))})
                     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-                    a1, a2 = st.columns([2, 3])
-                    with a1:
-                        code = st.text_input("Code", placeholder="e.g. LEARNOVA (or a new code)").strip()
-                        papers = st.number_input("Papers allowed", min_value=0, value=5, step=1)
-                    with a2:
-                        st.write("")
-                        b1, b2, b3 = st.columns(3)
-                        if b1.button("Save limit", disabled=not code):
-                            db_utils.admin_set_limit(code, papers * AVG_TOKENS_PER_PAPER)
-                            st.success(f"{code}: {papers} papers.")
-                        if b2.button("Reset usage", disabled=not code):
-                            db_utils.admin_reset_usage(code)
-                            st.success(f"{code}: usage reset to 0.")
-                        if b3.button("Disable code", disabled=not code):
-                            db_utils.admin_set_disabled(code, True)
-                            st.success(f"{code} disabled.")
+                    # A form, so the code and number are sent with the button press (no greyed-out first click)
+                    with st.form("admin_limits", clear_on_submit=False):
+                        a1, a2 = st.columns([2, 3])
+                        with a1:
+                            code = st.text_input("Code", placeholder="e.g. LEARNOVA (or a new code)")
+                            papers = st.number_input("Papers allowed", min_value=0, value=5, step=1)
+                        with a2:
+                            st.write("")
+                            b1, b2, b3 = st.columns(3)
+                            do_save = b1.form_submit_button("Save limit")
+                            do_reset = b2.form_submit_button("Reset usage")
+                            do_disable = b3.form_submit_button("Disable code")
+                    code = (code or "").strip()
+                    if (do_save or do_reset or do_disable) and not code:
+                        st.error("Type a code first.")
+                    elif do_save or do_reset or do_disable:
+                        try:
+                            if do_save:
+                                db_utils.admin_set_limit(code, int(papers) * AVG_TOKENS_PER_PAPER)
+                                msg = f"{code}: limit set to {int(papers)} papers."
+                            elif do_reset:
+                                db_utils.admin_reset_usage(code)
+                                msg = f"{code}: usage reset to 0."
+                            else:
+                                db_utils.admin_set_disabled(code, True)
+                                msg = f"{code} disabled."
+                            st.success(msg + " The table updates on the next refresh.")
+                        except Exception as e:
+                            st.error(f"Could not save: {e}")
                 except Exception as e:
                     st.error(f"Database error: {e}")
         elif pw:
