@@ -19,14 +19,25 @@ try:
     for _k, _v in st.secrets.items():
         if isinstance(_v, (str, int, float, bool)):
             os.environ[_k] = str(_v)
+        elif hasattr(_v, "items"):
+            # a value pasted under a [section] header still counts (e.g. DATABASE_URL)
+            for _k2, _v2 in _v.items():
+                if _k2 in ("DATABASE_URL",) and isinstance(_v2, str) and not os.environ.get(_k2):
+                    os.environ[_k2] = _v2
 except Exception:
     pass
 
 # Optional services: the app keeps working (stateless) if any of these fail.
+DB_STATUS = "not configured (DATABASE_URL not set) - using a temporary local file"
 try:
     import db_utils
     db_utils.init_connection_pool()
-except Exception as _db_err:  # noqa: F841
+    DB_STATUS = f"{db_utils.BACKEND} - connected"
+    if db_utils.BACKEND == "sqlite" and os.environ.get("DATABASE_URL"):
+        DB_STATUS = "sqlite - DATABASE_URL is set but was not used"
+except Exception as _db_err:
+    _msg = re.sub(r"://[^@\s]+@", "://***@", str(_db_err))[:300]
+    DB_STATUS = f"FAILED to connect: {type(_db_err).__name__}: {_msg}"
     db_utils = None
 
 try:
@@ -957,8 +968,9 @@ if show_admin:
     with tabs[3]:
         pw = st.text_input("Admin password", type="password")
         if pw and pw == os.environ.get("ADMIN_PASS"):
+            st.info(f"Database: {DB_STATUS}")
             if not db_utils:
-                st.warning("No database configured.")
+                st.warning("No database connected.")
             else:
                 try:
                     total_papers, total_tokens, per_user, recent = db_utils.get_admin_stats()
