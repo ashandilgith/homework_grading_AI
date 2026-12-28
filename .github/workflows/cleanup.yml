@@ -1,7 +1,8 @@
 name: Delete old student uploads
 
 # Every day, deletes the paper (the photos/PDF) of any class-upload submission that was not marked
-# within 24 hours. The row stays, marked "expired", so the teacher sees who needs to send again.
+# within that tutor code's "days to keep" (Admin tab; 1 day if not set). The row stays, marked "expired",
+# so the teacher sees who needs to send again.
 # Marked papers are already deleted by the app the moment they are marked.
 #
 # Needs one repository secret: DATABASE_URL (the same Supabase connection string as in Streamlit Secrets).
@@ -12,9 +13,9 @@ on:
     - cron: "30 20 * * *"    # 2:00 AM Sri Lanka time, every day
   workflow_dispatch:
     inputs:
-      hours:
-        description: "Delete unmarked papers older than this many hours"
-        default: "24"
+      days:
+        description: "Days to keep for codes with no setting in the Admin tab"
+        default: "1"
 
 jobs:
   cleanup:
@@ -22,10 +23,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - run: pip install psycopg2-binary
-      - name: Delete unmarked papers older than the limit
+      - name: Delete unmarked papers older than each code's limit
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          KEEP_HOURS: ${{ github.event.inputs.hours || '24' }}
+          DEFAULT_DAYS: ${{ github.event.inputs.days || '1' }}
         run: |
           python - <<'PY'
           import json, os, sys
@@ -37,8 +38,8 @@ jobs:
           url = url.replace("postgresql+pg8000://", "postgresql://").replace("postgres+pg8000://", "postgresql://")
           if "sslmode=" not in url:
               url += ("&" if "?" in url else "?") + "sslmode=require"
-          hours = int(os.environ.get("KEEP_HOURS") or 24)
-          note = json.dumps(["Deleted unmarked after 24 hours - ask the student to send it again"])
+          days = int(os.environ.get("DEFAULT_DAYS") or 1)
+          note = json.dumps(["Deleted unmarked after the time limit - ask the student to send it again"])
 
           conn = psycopg2.connect(url)
           try:
@@ -47,14 +48,27 @@ jobs:
                   if cur.fetchone()[0] is None:
                       print("No class uploads table yet - nothing to delete.")
                       sys.exit(0)
+                  cur.execute("""SELECT 1 FROM information_schema.columns
+                                 WHERE table_name = 'tutor_admin' AND column_name = 'keep_days'""")
+                  per_code = cur.fetchone() is not None
                   # created_at is stored in UTC without a time zone (the app uses utcnow())
-                  cur.execute(
-                      """UPDATE class_submissions
-                         SET paper_enc = NULL, status = 'expired', flags = %s
-                         WHERE paper_enc IS NOT NULL
-                           AND created_at < (NOW() AT TIME ZONE 'UTC') - make_interval(hours => %s)""",
-                      (note, hours))
-                  print(f"Deleted {cur.rowcount} unmarked paper(s) older than {hours} hours.")
+                  if per_code:
+                      cur.execute(
+                          """UPDATE class_submissions s
+                             SET paper_enc = NULL, status = 'expired', flags = %s
+                             FROM class_groups g LEFT JOIN tutor_admin a ON a.username = g.owner
+                             WHERE s.class_token = g.token
+                               AND s.paper_enc IS NOT NULL
+                               AND s.created_at < (NOW() AT TIME ZONE 'UTC') - make_interval(days => COALESCE(a.keep_days, %s))""",
+                          (note, days))
+                  else:
+                      cur.execute(
+                          """UPDATE class_submissions
+                             SET paper_enc = NULL, status = 'expired', flags = %s
+                             WHERE paper_enc IS NOT NULL
+                               AND created_at < (NOW() AT TIME ZONE 'UTC') - make_interval(days => %s)""",
+                          (note, days))
+                  print(f"Deleted {cur.rowcount} unmarked paper(s) past their code's limit (default {days} day(s)).")
                   cur.execute("SELECT COUNT(*) FROM class_submissions WHERE paper_enc IS NOT NULL")
                   print(f"Papers still waiting to be marked: {cur.fetchone()[0]}")
           finally:
