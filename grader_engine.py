@@ -107,6 +107,18 @@ def _pdf_parts(paths):
     uploaded = [upload_to_gemini(p) for p in paths]
     return uploaded, uploaded
 
+def page_order_note(order):
+    """[2, 1, 3] -> a sentence for the report; '' when the pages were already in order or the list is unusable."""
+    try:
+        order = [int(x) for x in (order or [])]
+    except (TypeError, ValueError):
+        return ""
+    if len(order) < 2 or sorted(order) != list(range(1, len(order) + 1)) or order == sorted(order):
+        return ""
+    return ("The pages were uploaded out of order, so they were read and marked in this order: "
+            + ", ".join(f"page {n}" for n in order) + " (numbered as uploaded).")
+
+
 def normalize_q(label):
     """'Q3(a)', 'q 3a', '3.a' -> '3a'."""
     t = str(label or "").strip().lower()
@@ -163,6 +175,16 @@ def build_prompt(max_score_override=0, has_style=False, settings=None):
     skip_instr = ("QUESTIONS THE TEACHER HAS LEFT OUT: " + ", ".join("Q" + q for q in skip) +
                   " (including all their parts). Do not mark them. Still list them, with status \"NOT MARKED\", "
                   "score 0 and their usual max, and do not mention them as weaknesses.") if skip else ""
+    if settings.get("check_pages"):
+        skip_instr += ("\n    PAGE ORDER AND PAGE CHECK: these pages were photographed by hand and may be in the wrong order, "
+                       "upside down or sideways. Before marking, work out the correct reading order from printed page "
+                       "numbers, question numbers and sentences or workings that continue from one page to the next. "
+                       "Read any upside-down or sideways page as if it were turned the right way up. Mark the paper in "
+                       "that correct order, so an answer split across pages is judged as one answer. Add two top-level "
+                       "fields: \"page_order\": the page numbers as uploaded (1 = first page uploaded) listed in the "
+                       "correct reading order, e.g. [2, 1, 3]; and \"page_note\": one short sentence if any page is "
+                       "repeated, cut off, upside down or unreadable, or if a question seems to be missing; otherwise an "
+                       "empty string.")
     # --- STYLE GUIDE ---
     style_instruction = "IMPORTANT: Adopt the TONE and STYLE of the provided 'Style Guide' PDF." if has_style else ""
 
@@ -328,7 +350,13 @@ def parse_model_output(raw_text, tokens=0, max_score_override=0, settings=None):
             final_max = sum(_num(q.get("max")) for q in data.get("questions", []))
 
         student_name = data.get("student_name", "Unknown Student")
-        report_lines = [f"**Student Name:** {student_name}", "\n### Detailed Question Breakdown"]
+        report_lines = [f"**Student Name:** {student_name}"]
+        order_note = page_order_note(data.get("page_order"))
+        if order_note:
+            report_lines.append(f"**Page order:** {order_note}")
+        if str(data.get("page_note") or "").strip():
+            report_lines.append(f"**Page check:** {str(data['page_note']).strip()}")
+        report_lines.append("\n### Detailed Question Breakdown")
         for q in data.get("questions", []):
             label = str(q.get("q", "?")).strip()
             if not label.upper().startswith("Q"):
