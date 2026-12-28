@@ -1,0 +1,38 @@
+name: Overnight marking
+# Needs repository secrets GEMINI_API_KEY, DATABASE_URL and ENCRYPTION_PASSPHRASE
+# (the same passphrase as in Streamlit Secrets, at least 12 characters).
+
+on:
+  schedule:
+    - cron: "0 16 * * *"    # 9:30 PM Sri Lanka: submit tonight's queue and wait for results
+    - cron: "30 0 * * *"    # 6:00 AM Sri Lanka: collect anything still running
+  workflow_dispatch:
+    inputs:
+      step:
+        description: "run, submit or collect"
+        default: "run"
+
+jobs:
+  mark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ui-refresh-dec26    # the live app's code (main is older); scheduled jobs must live on main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install google-genai sqlalchemy pg8000 cryptography python-dotenv pandas
+      - name: Overnight batch
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ENCRYPTION_PASSPHRASE: ${{ secrets.ENCRYPTION_PASSPHRASE }}
+          GEMINI_OVERNIGHT_MODEL: ${{ vars.GEMINI_OVERNIGHT_MODEL || 'gemini-3.5-flash-lite' }}
+        run: |
+          STEP="${{ github.event.inputs.step }}"
+          if [ -z "$STEP" ]; then
+            if [ "${{ github.event.schedule }}" = "30 0 * * *" ]; then STEP=collect; else STEP=run; fi
+          fi
+          python nightly_batch.py "$STEP"
