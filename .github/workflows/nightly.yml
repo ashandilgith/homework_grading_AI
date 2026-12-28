@@ -1,5 +1,5 @@
 name: Overnight marking
-# Needs repository secrets GEMINI_API_KEY, DATABASE_URL and ENCRYPTION_PASSPHRASE
+# Needs repository secrets GEMINI_API_KEY (or GOOGLE_API_KEY), DATABASE_URL and ENCRYPTION_PASSPHRASE
 # (the same passphrase as in Streamlit Secrets, at least 12 characters).
 
 on:
@@ -27,6 +27,7 @@ jobs:
       - name: Overnight batch
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           ENCRYPTION_PASSPHRASE: ${{ secrets.ENCRYPTION_PASSPHRASE }}
           GEMINI_OVERNIGHT_MODEL: ${{ vars.GEMINI_OVERNIGHT_MODEL || 'gemini-3.5-flash-lite' }}
