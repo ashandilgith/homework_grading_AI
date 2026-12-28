@@ -216,6 +216,18 @@ def build_prompt(max_score_override=0, has_style=False, settings=None):
                "UNATTEMPTED" = no answer - ensure to mark unattempted questions as unattempted.
        - Provide a SHORT justification explaining WHY marks were awarded or lost
 
+    4b. Line-by-line checking for calculations, accounts and statements (MANDATORY):
+       - List to yourself every entry/figure the scheme awards a mark for, then check the student's answer for EACH one.
+       - A missing line item, a wrong figure, or an item on the wrong side loses that item's mark(s).
+       - Apply "own figure" (of) marks only where the scheme allows them.
+       - Give full marks ONLY if every mark-earning item in the scheme is present and correct. Name the missing or
+         wrong items in the reason (e.g. "Rent payable 1,500 missing; sundry expenses should be 1,740").
+
+    4c. Optional questions:
+       - If the paper tells students to answer only some questions (e.g. "Answer THREE questions from this section"),
+         mark the questions the student answered. List each question they did not choose with status "NOT MARKED",
+         score 0, max 0. Never count an unchosen optional question as UNATTEMPTED.
+
     5. Consistency rules:
        - NEVER award marks without justification
        - NEVER exceed max marks
@@ -303,10 +315,12 @@ def parse_model_output(raw_text, tokens=0, max_score_override=0, settings=None):
         skip = parse_skip_list((settings or {}).get("skip", ""))
         for q in data.get("questions", []):
             q["score"] = max(0.0, min(_num(q.get("score")), _num(q.get("max")) or _num(q.get("score"))))
-            if skip and is_skipped(q.get("q"), skip):
+            if str(q.get("status", "")).strip().upper() == "NOT MARKED" or (skip and is_skipped(q.get("q"), skip)):
                 # Enforced here in code, whatever the model returned: not marked, not counted.
+                teacher = bool(skip and is_skipped(q.get("q"), skip))
                 q.update(score=0, max=0, status="NOT MARKED",
-                         reason="Left out by the teacher. Not counted in the total.")
+                         reason=("Left out by the teacher." if teacher else "Optional question not chosen by the student.")
+                         + " Not counted in the total.")
         calculated_score = sum(_num(q.get("score")) for q in data.get("questions", []))
         if int(max_score_override) > 0:
             final_max = int(max_score_override)
