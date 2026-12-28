@@ -51,6 +51,11 @@ except Exception:
     overnight = None
 
 try:
+    import class_uploads
+except Exception:
+    class_uploads = None
+
+try:
     import grader_engine
     GRADER_ERROR = None if (getattr(grader_engine, "api_key", None) or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")) else "no Gemini API key is set"
 except Exception as _e:
@@ -485,6 +490,8 @@ st.session_state.setdefault("tutor", "")
 
 authorized_users = get_authorized_users()
 
+
+
 # ---------------------------------------------------------------------------
 # MARKING SETTINGS PER CODE
 # Defaults can be set by us in Secrets (TUTOR_SETTINGS = '{"LEARNOVA": {"spelling": "ignore"}}');
@@ -550,6 +557,108 @@ def current_settings():
     return {"spelling": ss.get("set_spelling", "scheme"), "spelling_penalty": ss.get("set_penalty", 1),
             "spelling_cap": ss.get("set_cap", 2), "rules": (ss.get("set_rules") or "").strip(),
             "skip": (ss.get("set_skip") or "").strip()}
+
+
+# ---------------------------------------------------------------------------
+# STUDENT UPLOAD PAGE (class QR link: ?class=<token>) - no teacher UI at all
+# ---------------------------------------------------------------------------
+_SVG_TICK = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M5 12.5l4.2 4.2L19 7" stroke="#F2A93B" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+
+
+def pdf_page_count(b):
+    try:
+        from pypdf import PdfReader
+        return len(PdfReader(io.BytesIO(b)).pages)
+    except Exception:
+        return 1
+
+
+def render_student_upload(token):
+    st.markdown("<style>[data-testid=stSidebar],[data-testid=stSidebarCollapsedControl]{display:none}</style>",
+                unsafe_allow_html=True)
+    st.markdown(f'<div class="logo"><div class="mark">{_SVG_TICK}</div>Eskwela <span class="tag">CLASS UPLOAD</span></div>',
+                unsafe_allow_html=True)
+    if not (class_uploads and db_utils and (getattr(db_utils, "BACKEND", "") != "sqlite" or os.environ.get("CLASS_UPLOADS_SQLITE") == "1")):
+        st.error("Class uploads aren't available right now. Please send your paper to your teacher.")
+        return
+    try:
+        cls = class_uploads.get_class(token)
+    except Exception:
+        cls = None
+    if not cls:
+        st.error("This class link isn't valid. Please check the QR code with your teacher.")
+        return
+    st.markdown(f"## {esc(cls['name'])}")
+    if not cls["open"]:
+        st.warning("Your teacher has closed uploads for this class.")
+        return
+    if st.session_state.get("sent_ok") == token:
+        st.success(st.session_state.get("sent_msg", "Received."))
+        if st.button("Send another paper"):
+            st.session_state.sent_ok = None
+            st.rerun()
+        return
+    people = class_uploads.roster(token)
+    labels = {p["id"]: p["name"] + (f"  ({p['index_no']})" if p["index_no"] else "") for p in people}
+    sid = st.selectbox("Your name", [None] + list(labels),
+                       format_func=lambda k: "Choose your name" if k is None else labels[k])
+    pin = st.text_input("Your PIN (from your teacher)", max_chars=8)
+    files = st.file_uploader("Photos or PDF of your answer pages", type=["pdf", *IMG_TYPES],
+                             accept_multiple_files=True,
+                             help="Write your name on every page. Take photos flat, in good light.")
+    order = []
+    if files:
+        st.markdown("**Check the page order.** Change the numbers if a page is in the wrong place.")
+        cols = st.columns(min(4, len(files)))
+        for i, f in enumerate(files):
+            with cols[i % len(cols)]:
+                if f.name.lower().endswith(IMG_TYPES):
+                    st.image(f, use_container_width=True)
+                else:
+                    st.markdown(f"PDF: {esc(f.name)}")
+                pos = st.number_input("Page", min_value=1, max_value=len(files), value=i + 1, key=f"pos_{i}_{f.name}")
+                order.append((pos, i, f))
+    own = st.checkbox("These are my own answers.")
+    if st.button("Send my paper", type="primary"):
+        if not sid:
+            st.error("Choose your name first.")
+            return
+        if not pin:
+            st.error("Enter the PIN your teacher gave you.")
+            return
+        if not files:
+            st.error("Add the photos or PDF of your pages.")
+            return
+        if not own:
+            st.error("Tick the box to confirm these are your own answers.")
+            return
+        ok, msg = class_uploads.check_pin(token, sid, pin)
+        if not ok:
+            st.error(msg)
+            return
+        positions = [p for p, _, _ in order]
+        if len(set(positions)) != len(positions):
+            st.error("Two pages have the same number. Give each page its own number.")
+            return
+        ordered = [f for _, _, f in sorted(order, key=lambda t: (t[0], t[1]))]
+        try:
+            pdf = to_pdf_bytes(ordered)
+        except Exception as e:
+            st.error(f"Couldn't read one of the files: {e}")
+            return
+        n = pdf_page_count(pdf)
+        class_uploads.add_submission(token, sid, pdf, n)
+        st.session_state.sent_ok = token
+        st.session_state.sent_msg = (f"Thanks, {labels[sid].split('  (')[0]}. Your {n} page{'s' if n != 1 else ''} "
+                                     "reached your teacher. You can close this page.")
+        st.rerun()
+    st.caption("Your paper goes only to your teacher, is stored encrypted, and is deleted once it's marked.")
+
+
+_class_token = st.query_params.get("class")
+if _class_token:
+    render_student_upload(_class_token)
+    st.stop()
 
 
 # SIDEBAR: SIGN IN + CREDITS
@@ -623,7 +732,7 @@ st.markdown(
 
 query = st.query_params
 show_admin = query.get("admin") == "1"
-tab_names = ["Mark papers", "My history", "How it works"] + (["Admin"] if show_admin else [])
+tab_names = ["Mark papers", "My history", "How it works", "Class uploads"] + (["Admin"] if show_admin else [])
 tabs = st.tabs(tab_names)
 
 # ===========================================================================
@@ -962,10 +1071,208 @@ Credits are sold in packs of papers. {contact_line()} for current prices or a sc
         )
 
 # ===========================================================================
+# TAB: CLASS UPLOADS (class QR code + student PINs)
+# ===========================================================================
+def local_time(d):
+    """UTC from the database -> the teacher's local time (APP_TZ, default Sri Lanka)."""
+    if not d:
+        return ""
+    try:
+        from zoneinfo import ZoneInfo
+        d = d.replace(tzinfo=ZoneInfo("UTC")).astimezone(ZoneInfo(os.environ.get("APP_TZ", "Asia/Colombo")))
+    except Exception:
+        pass
+    return d.strftime("%d %b %I:%M %p")
+
+
+def pin_slips_pdf(class_name, link, rows):
+    pdf = FPDF()
+    pdf.set_auto_page_break(True, 12)
+    pdf.add_page()
+    safe = lambda t: str(t).encode("latin-1", "replace").decode("latin-1")
+    for i, r in enumerate(rows):
+        if i and i % 8 == 0:
+            pdf.add_page()
+        pdf.set_font("Arial", "B", 12)
+        pdf.cell(0, 7, safe(f"{class_name}  -  {r['name']}"), ln=1)
+        pdf.set_font("Arial", "", 11)
+        pdf.cell(0, 6, safe(f"Your PIN: {r.get('pin', '')}      Upload link: {link}"), ln=1)
+        pdf.cell(0, 6, "Scan the class QR code or open the link, choose your name, enter your PIN, upload your pages.", ln=1)
+        pdf.cell(0, 4, "-" * 110, ln=1)
+    out = pdf.output(dest="S")
+    return out.encode("latin-1") if isinstance(out, str) else bytes(out)
+
+
+with tabs[3]:
+    st.markdown("### Class uploads")
+    st.markdown('<p class="small">Students scan one QR code for the class, choose their name, enter their PIN and '
+                'upload photos of their pages. Their pages arrive grouped and in order. Papers are stored encrypted '
+                'and deleted once they are marked.</p>', unsafe_allow_html=True)
+    db_ok = bool(class_uploads and db_utils and (getattr(db_utils, "BACKEND", "") != "sqlite" or os.environ.get("CLASS_UPLOADS_SQLITE") == "1"))
+    if not is_authorized:
+        st.info("Enter your tutor code in the side panel to set up a class.")
+    elif not db_ok:
+        st.warning("Class uploads need the online database, which isn't connected right now. " + contact_line())
+    else:
+        app_url = os.environ.get("APP_URL", "https://eskwela.streamlit.app").rstrip("/")
+        try:
+            class_uploads.purge_old()
+        except Exception:
+            pass
+        with st.expander("Set up a new class", expanded=not class_uploads.list_classes(tutor_input)):
+            cname = st.text_input("Class name", placeholder="e.g. Grade 11 Accounting - Saturday")
+            roster_text = st.text_area("Students, one per line (name, then index number if you use one)",
+                                       placeholder="Nimal Perera, 1021\nSara Fernando, 1022", height=150)
+            if st.button("Create class and PINs"):
+                people = class_uploads.parse_roster(roster_text)
+            else:
+                people = None
+            if people is not None and not (cname.strip() and people):
+                st.warning("Add a class name and at least one student.")
+            elif people:
+                tok, pins = class_uploads.create_class(tutor_input, cname.strip(), people)
+                st.session_state.cls_pick = tok
+                st.success(f"Class created with {len(pins)} students. Print or share the PINs below.")
+        mine = class_uploads.list_classes(tutor_input)
+        if mine:
+            ids = [c["token"] for c in mine]
+            pick = st.selectbox("Class", ids, index=ids.index(st.session_state.get("cls_pick")) if st.session_state.get("cls_pick") in ids else 0,
+                                format_func=lambda t: next(c["name"] for c in mine if c["token"] == t))
+            cls = next(c for c in mine if c["token"] == pick)
+            link = f"{app_url}/?class={pick}"
+            q1, q2 = st.columns([1, 2])
+            with q1:
+                try:
+                    qr = class_uploads.qr_png(link)
+                    st.image(qr, width=220)
+                    st.download_button("Download QR code", qr, file_name=f"eskwela_class_qr.png", mime="image/png")
+                except Exception as e:
+                    st.caption(f"QR code unavailable: {e}")
+            with q2:
+                st.markdown(f"**Upload link:** {link}")
+                is_open = st.toggle("Taking uploads", value=bool(cls["open"]), key=f"open_{pick}")
+                if is_open != bool(cls["open"]):
+                    class_uploads.set_open(pick, tutor_input, is_open)
+                    st.rerun()
+                people = class_uploads.roster(pick, with_pins=True)
+                with st.expander(f"Students and PINs ({len(people)})"):
+                    st.dataframe(pd.DataFrame([{"name": p["name"], "index": p["index_no"], "PIN": p.get("pin", "")} for p in people]),
+                                 use_container_width=True, hide_index=True)
+                    c1, c2 = st.columns(2)
+                    c1.download_button("PINs (CSV)", pd.DataFrame([{"name": p["name"], "index": p["index_no"], "PIN": p.get("pin", ""), "link": link} for p in people]).to_csv(index=False),
+                                       file_name="class_pins.csv")
+                    try:
+                        c2.download_button("PIN slips to print (PDF)", pin_slips_pdf(cls["name"], link, people),
+                                           file_name="class_pin_slips.pdf", mime="application/pdf")
+                    except Exception as e:
+                        c2.caption(f"Slips unavailable: {e}")
+
+            subs = class_uploads.list_submissions(pick)
+            sent_ids = {r["student_id"] for r in subs}
+            missing = [p["name"] for p in people if p["id"] not in sent_ids]
+            st.markdown(f"#### Papers received: {len(sent_ids)} of {len(people)} students")
+            if missing:
+                st.caption("Not received yet: " + ", ".join(missing))
+            if subs:
+                st.dataframe(pd.DataFrame([{
+                    "student": r["name"], "pages": r["n_pages"],
+                    "received": local_time(r["created_at"]),
+                    "status": r["status"], "score": f"{r['score']:g} / {r['total']:g}" if r["score"] is not None and r["total"] else "",
+                    "checks": "; ".join(r["flags"])} for r in subs]), use_container_width=True, hide_index=True)
+
+            waiting = [r for r in subs if r["status"] in ("waiting", "failed")]
+            # if a student sent twice, mark only their latest paper
+            latest = {}
+            for r in waiting:
+                if r["student_id"] not in latest or r["created_at"] > latest[r["student_id"]]["created_at"]:
+                    latest[r["student_id"]] = r
+            to_mark = list(latest.values())
+            st.markdown("#### Mark the papers")
+            cscheme = st.file_uploader("Marking scheme (PDF or photos)", type=["pdf", *IMG_TYPES],
+                                       accept_multiple_files=True, key=f"cls_scheme_{pick}")
+            st.caption("Your marking rules from the Mark papers tab (spelling, questions to leave out, your own rules) apply here too.")
+            left = st.session_state.get("papers_left", 0)
+            go = st.button(f"Mark {len(to_mark)} paper{'s' if len(to_mark) != 1 else ''}", type="primary",
+                           disabled=not (to_mark and cscheme and grader_engine is not None))
+            if go and len(to_mark) > left:
+                st.error(f"That's more papers than your code has left ({left}). " + contact_line())
+            elif go:
+                workdir = tempfile.mkdtemp(prefix="eskwela_cls_")
+                sch = os.path.join(workdir, "scheme.pdf")
+                with open(sch, "wb") as fh:
+                    fh.write(to_pdf_bytes(cscheme))
+                prog = st.progress(0.0, text="Starting…")
+                sett = {**current_settings(), "check_pages": True}
+                for i, r in enumerate(to_mark):
+                    prog.progress(i / len(to_mark), text=f"Marking {r['name']} ({i + 1} of {len(to_mark)})…")
+                    for other in waiting:
+                        if other["student_id"] == r["student_id"] and other["id"] != r["id"]:
+                            class_uploads.set_replaced(pick, other["id"])
+                    sp = os.path.join(workdir, f"student_{i}.pdf")
+                    flags = [f for f in r["flags"] if not f.startswith("Sent more than once")]
+                    try:
+                        with open(sp, "wb") as fh:
+                            fh.write(class_uploads.paper_bytes(pick, r["id"]) or b"")
+                        score, feedback, tokens = grader_engine.grade_submission(sp, sch, None, max_score_override=max_score_input, settings=sett)
+                        found, total = parse_report_header(feedback)
+                        feedback = feedback.replace(f"**Student Name:** {found}", f"**Student Name:** {r['name']}", 1)
+                        m = class_uploads.name_matches(r["name"], found)
+                        if m is False:
+                            flags.append(f"Name on paper looks like '{found}', not {r['name']} - please check")
+                        elif m is None:
+                            flags.append("No readable name on the paper")
+                        pc = re.search(r"\*\*Page check:\*\*\s*(.+)", feedback)
+                        if pc:
+                            flags.append("Pages: " + pc.group(1).strip())
+                        if any(f.startswith("Sent more than once") for f in r["flags"]):
+                            flags.append("Sent more than once - marked the latest")
+                        class_uploads.save_result(pick, r["id"], float(score), total, feedback, flags, ok=True)
+                        if db_utils:
+                            try:
+                                db_utils.save_grade(tutor_input, f"{cls['name']} / {r['name']}", score, feedback, "", tokens)
+                            except Exception:
+                                pass
+                    except Exception as e:
+                        class_uploads.save_result(pick, r["id"], None, None, None, flags + [f"Could not mark: {e}"], ok=False)
+                    finally:
+                        try:
+                            os.remove(sp)
+                        except OSError:
+                            pass
+                prog.progress(1.0, text="Done")
+                try:
+                    os.remove(sch)
+                except OSError:
+                    pass
+                st.rerun()
+
+            marked = [r for r in subs if r["status"] == "marked" and r["feedback"]]
+            if marked:
+                st.markdown("#### Reports")
+                tmpd = tempfile.mkdtemp(prefix="eskwela_clsr_")
+                zbuf = io.BytesIO()
+                with zipfile.ZipFile(zbuf, "w") as zf:
+                    for r in marked:
+                        pth = create_pdf_report(r["feedback"], r["name"] + ".pdf", tmpd)
+                        zf.write(pth, os.path.basename(pth))
+                d1, d2 = st.columns(2)
+                d1.download_button("Download all reports (ZIP)", zbuf.getvalue(), file_name="class_reports.zip", use_container_width=True)
+                d2.download_button("Scores (CSV)", pd.DataFrame([{"student": r["name"], "index": r["index_no"], "score": r["score"],
+                                                                 "total": r["total"], "checks": "; ".join(r["flags"])} for r in marked]).to_csv(index=False),
+                                   file_name="class_scores.csv", use_container_width=True)
+                for r in marked:
+                    with st.expander(f"{r['name']} · {r['score']:g} / {r['total']:g}" + ("  ⚠" if r["flags"] else "")):
+                        for f in r["flags"]:
+                            st.warning(f)
+                        for q in parse_questions(r["feedback"]):
+                            st.markdown(f"**{esc(q['q'])}** · {q['score']} / {q['max']} · {q['status'].title()} — {esc(q['reason'])}")
+
+
+# ===========================================================================
 # TAB: ADMIN (only with ?admin=1)
 # ===========================================================================
 if show_admin:
-    with tabs[3]:
+    with tabs[4]:
         pw = st.text_input("Admin password", type="password")
         if pw and pw == os.environ.get("ADMIN_PASS"):
             st.info(f"Database: {DB_STATUS}")

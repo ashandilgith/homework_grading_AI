@@ -163,6 +163,10 @@ def build_prompt(max_score_override=0, has_style=False, settings=None):
     skip_instr = ("QUESTIONS THE TEACHER HAS LEFT OUT: " + ", ".join("Q" + q for q in skip) +
                   " (including all their parts). Do not mark them. Still list them, with status \"NOT MARKED\", "
                   "score 0 and their usual max, and do not mention them as weaknesses.") if skip else ""
+    if settings.get("check_pages"):
+        skip_instr += ("\n    PAGE CHECK: the student photographed these pages themselves. Add a top-level field "
+                       "\"page_note\": one short sentence if pages look out of order, repeated, cut off or unreadable, "
+                       "or if a question seems to be missing; otherwise an empty string.")
     # --- STYLE GUIDE ---
     style_instruction = "IMPORTANT: Adopt the TONE and STYLE of the provided 'Style Guide' PDF." if has_style else ""
 
@@ -328,7 +332,10 @@ def parse_model_output(raw_text, tokens=0, max_score_override=0, settings=None):
             final_max = sum(_num(q.get("max")) for q in data.get("questions", []))
 
         student_name = data.get("student_name", "Unknown Student")
-        report_lines = [f"**Student Name:** {student_name}", "\n### Detailed Question Breakdown"]
+        report_lines = [f"**Student Name:** {student_name}"]
+        if str(data.get("page_note") or "").strip():
+            report_lines.append(f"**Page check:** {str(data['page_note']).strip()}")
+        report_lines.append("\n### Detailed Question Breakdown")
         for q in data.get("questions", []):
             label = str(q.get("q", "?")).strip()
             if not label.upper().startswith("Q"):
