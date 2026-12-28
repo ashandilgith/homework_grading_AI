@@ -21,7 +21,8 @@ import db_utils
 
 MAX_PIN_FAILS = 5          # per student, then locked for LOCK_MINUTES
 LOCK_MINUTES = 15
-KEEP_DAYS = 14             # unmarked papers are deleted after this many days
+KEEP_HOURS = int(os.environ.get("CLASS_KEEP_HOURS", "24"))   # unmarked papers are deleted after this many hours
+EXPIRED_NOTE = "Deleted unmarked after 24 hours - ask the student to send it again"
 
 _md = sa.MetaData()
 classes = sa.Table(
@@ -52,7 +53,7 @@ submissions = sa.Table(
     sa.Column("created_at", sa.DateTime),
     sa.Column("n_pages", sa.Integer, default=0),
     sa.Column("paper_enc", sa.LargeBinary, nullable=True),
-    sa.Column("status", sa.String(20), default="waiting"),   # waiting, marked, failed, replaced
+    sa.Column("status", sa.String(20), default="waiting"),   # waiting, marked, failed, replaced, expired
     sa.Column("score", sa.Float, nullable=True),
     sa.Column("total", sa.Float, nullable=True),
     sa.Column("feedback", sa.Text, nullable=True),
@@ -239,12 +240,13 @@ def save_result(token, submission_id, score, total, feedback, flags, ok=True):
                           flags=json.dumps(flags), marked_at=_now(), paper_enc=None if ok else submissions.c.paper_enc))
 
 
-def purge_old():
-    """Deletes unmarked papers older than KEEP_DAYS."""
-    cutoff = _now() - dt.timedelta(days=KEEP_DAYS)
+def purge_old(hours=None):
+    """Deletes the paper of any submission not marked within KEEP_HOURS (status -> expired).
+    The same rule runs daily from GitHub Actions (.github/workflows/cleanup.yml)."""
+    cutoff = _now() - dt.timedelta(hours=hours or KEEP_HOURS)
     with _engine().begin() as c:
         c.execute(submissions.update().where((submissions.c.created_at < cutoff) & (submissions.c.paper_enc.isnot(None)))
-                  .values(paper_enc=None, status="replaced"))
+                  .values(paper_enc=None, status="expired", flags=json.dumps([EXPIRED_NOTE])))
 
 
 def name_matches(expected, found):

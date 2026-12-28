@@ -689,7 +689,7 @@ def render_student_upload(token):
         st.session_state.sent_msg = (f"Thanks, {labels[sid].split('  (')[0]}. Your {n} page{'s' if n != 1 else ''} "
                                      "reached your teacher. You can close this page.")
         st.rerun()
-    st.caption("Your paper goes only to your teacher, is stored encrypted, and is deleted once it's marked.")
+    st.caption("Your paper goes only to your teacher, is stored encrypted, and is deleted once it's marked (or after 24 hours if it isn't).")
 
 
 _class_token = st.query_params.get("class")
@@ -1199,7 +1199,7 @@ with tabs[3]:
     st.markdown("### Class uploads")
     st.markdown('<p class="small">Students scan one QR code for the class, choose their name, enter their PIN and '
                 'upload photos of their pages. Their pages arrive grouped and in order. Papers are stored encrypted '
-                'and deleted once they are marked.</p>', unsafe_allow_html=True)
+                'and deleted once they are marked, or after 24 hours if they are not.</p>', unsafe_allow_html=True)
     db_ok = bool(class_uploads and db_utils and (getattr(db_utils, "BACKEND", "") != "sqlite" or os.environ.get("CLASS_UPLOADS_SQLITE") == "1"))
     if not is_authorized:
         st.info("Enter your tutor code in the side panel to set up a class.")
@@ -1260,11 +1260,15 @@ with tabs[3]:
                         c2.caption(f"Slips unavailable: {e}")
 
             subs = class_uploads.list_submissions(pick)
-            sent_ids = {r["student_id"] for r in subs}
-            missing = [p["name"] for p in people if p["id"] not in sent_ids]
+            sent_ids = {r["student_id"] for r in subs if r["status"] != "expired"}
+            expired_ids = {r["student_id"] for r in subs if r["status"] == "expired"} - sent_ids
+            missing = [p["name"] + (" (paper expired, ask to resend)" if p["id"] in expired_ids else "")
+                       for p in people if p["id"] not in sent_ids]
             st.markdown(f"#### Papers received: {len(sent_ids)} of {len(people)} students")
             if missing:
                 st.caption("Not received yet: " + ", ".join(missing))
+            st.caption(f"Mark papers within {class_uploads.KEEP_HOURS} hours of receiving them. "
+                       "Unmarked papers are deleted after that, to keep students' work private.")
             if subs:
                 st.dataframe(pd.DataFrame([{
                     "student": r["name"], "pages": r["n_pages"],
