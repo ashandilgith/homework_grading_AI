@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import re
 import tempfile
@@ -194,6 +195,7 @@ div[data-testid="stColumn"] div[data-testid="stVerticalBlock"]:has(> div .card-h
 .p-PARTIAL { background:#FDF0DC; color: var(--part); }
 .p-INCORRECT { background:#FBE6DC; color: var(--bad); }
 .p-UNATTEMPTED { background:#EEF0F1; color:#6B7680; }
+.p-NOT { background:#F1F2F6; color:#8A8FA3; }
 .summ { display:grid; grid-template-columns: repeat(3,1fr); gap: 12px; margin-top: 4px; }
 .summ div { background:#FBFAF6; border:1px solid #F1EEE6; border-radius: 12px; padding: 12px 14px; font-size: 13.5px; color: var(--ink); }
 .summ b { display:block; font-size: 12px; text-transform: uppercase; letter-spacing:.05em; color: var(--ink-soft); margin-bottom: 4px; }
@@ -307,6 +309,7 @@ STATUS_COLORS = {
     "PARTIAL": (217, 119, 6),
     "INCORRECT": (194, 65, 12),
     "UNATTEMPTED": (127, 140, 141),
+    "NOT MARKED": (150, 155, 170),
 }
 
 
@@ -323,7 +326,7 @@ def parse_questions(feedback):
 
 
 def _status_color(status):
-    for key in ("UNATTEMPTED", "INCORRECT", "PARTIAL", "CORRECT"):
+    for key in ("NOT MARKED", "UNATTEMPTED", "INCORRECT", "PARTIAL", "CORRECT"):
         if key in status:
             return STATUS_COLORS[key]
     return (0, 0, 0)
@@ -452,6 +455,34 @@ st.session_state.setdefault("tutor", "")
 authorized_users = get_authorized_users()
 
 # ---------------------------------------------------------------------------
+# MARKING SETTINGS PER CODE
+# Defaults can be set by us in Secrets (TUTOR_SETTINGS = '{"LEARNOVA": {"spelling": "ignore"}}');
+# a teacher's own saved settings (database) take priority.
+SPELLING_OPTIONS = {"scheme": "Follow the marking scheme", "ignore": "Ignore spelling mistakes",
+                    "deduct": "Deduct marks for spelling mistakes"}
+
+
+def load_settings(code):
+    out = {}
+    try:
+        out.update(json.loads(os.environ.get("TUTOR_SETTINGS", "") or "{}").get(code, {}))
+    except Exception:
+        pass
+    if db_utils and code:
+        try:
+            out.update(db_utils.get_tutor_settings(code))
+        except Exception:
+            pass
+    return out
+
+
+def current_settings():
+    ss = st.session_state
+    return {"spelling": ss.get("set_spelling", "scheme"), "spelling_penalty": ss.get("set_penalty", 1),
+            "spelling_cap": ss.get("set_cap", 2), "rules": (ss.get("set_rules") or "").strip(),
+            "skip": (ss.get("set_skip") or "").strip()}
+
+
 # SIDEBAR: SIGN IN + CREDITS
 # ---------------------------------------------------------------------------
 with st.sidebar:
@@ -550,6 +581,40 @@ with tabs[0]:
             if st.checkbox("Match the tone of a sample report"):
                 uploaded_template = st.file_uploader("Sample report (PDF)", type=["pdf"])
 
+    # Teacher's marking rules, remembered per tutor code
+    if is_authorized and st.session_state.get("settings_for") != tutor_input:
+        saved = load_settings(tutor_input)
+        st.session_state.settings_for = tutor_input
+        st.session_state.set_spelling = saved.get("spelling", "scheme")
+        st.session_state.set_penalty = float(saved.get("spelling_penalty", 1))
+        st.session_state.set_cap = float(saved.get("spelling_cap", 2))
+        st.session_state.set_rules = saved.get("rules", "")
+        st.session_state.set_skip = saved.get("skip", "")
+    with st.expander("Marking rules (optional): spelling, questions to leave out, your own rules"):
+        r1, r2 = st.columns(2)
+        with r1:
+            st.selectbox("Spelling and grammar", list(SPELLING_OPTIONS), format_func=SPELLING_OPTIONS.get,
+                         key="set_spelling")
+            if st.session_state.get("set_spelling") == "deduct":
+                p1, p2 = st.columns(2)
+                p1.number_input("Marks off per mistake", min_value=0.5, max_value=5.0, step=0.5, key="set_penalty")
+                p2.number_input("Most off per question", min_value=0.5, max_value=20.0, step=0.5, key="set_cap")
+            st.text_input("Questions to leave out", key="set_skip", placeholder="e.g. Q3, Q5b",
+                          help="These questions are not marked and not counted in the total. "
+                               "Q3 also leaves out 3a, 3b and so on. If you set Total marks, give the total without them.")
+        with r2:
+            st.text_area("Your own marking rules", key="set_rules", height=120, max_chars=1500,
+                         placeholder="e.g. Accept answers in Sinhala or English. Give method marks even if the final answer is wrong.")
+        save_col, info_col = st.columns([1, 3])
+        if save_col.button("Save as my defaults", disabled=not (is_authorized and db_utils)):
+            try:
+                db_utils.save_tutor_settings(tutor_input, current_settings())
+                info_col.success("Saved. These rules will load each time you use your code.")
+            except Exception as e:
+                info_col.error(f"Could not save: {e}")
+        else:
+            info_col.caption("Applies to every paper in this batch.")
+
     st.write("")
     n = len(uploaded_files or [])
     ready = is_authorized and uploaded_scheme is not None and n > 0 and grader_engine is not None
@@ -583,7 +648,8 @@ with tabs[0]:
             try:
                 job_id = overnight.queue_job(
                     tutor_input, bytes(uploaded_scheme.getbuffer()),
-                    [(f.name, bytes(f.getbuffer())) for f in uploaded_files], max_score_input)
+                    [(f.name, bytes(f.getbuffer())) for f in uploaded_files], max_score_input,
+                    settings=current_settings())
                 st.success(f"Queued {n} paper{'s' if n != 1 else ''} (batch #{job_id}). "
                            f"Reports will be ready by {overnight.READY_TEXT}. Papers are stored encrypted "
                            "and deleted once they are marked.")
@@ -650,7 +716,8 @@ with tabs[0]:
             row = {"file": student_file.name, "ok": False}
             try:
                 score, feedback, tokens = grader_engine.grade_submission(
-                    student_path, scheme_path, template_path, max_score_override=max_score_input
+                    student_path, scheme_path, template_path, max_score_override=max_score_input,
+                    settings=current_settings()
                 )
                 name, total = parse_report_header(feedback)
                 pdf_path = create_pdf_report(feedback, student_file.name, workdir)
@@ -780,6 +847,7 @@ with tabs[2]:
 - Reads each answer paper, handwritten or typed, including diagrams. A clear scan or phone photo saved as PDF works well.
 - Breaks the paper into every question and sub-question.
 - Marks each one strictly against **your** marking scheme and says why marks were given or lost.
+- Follows your rules: ignore or deduct marks for spelling, leave out questions, add your own instructions (saved to your code).
 - Adds up the marks in code (not by the AI), so totals are always consistent.
 - Writes strengths, weak areas and next steps for each student.
 

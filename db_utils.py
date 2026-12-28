@@ -36,6 +36,13 @@ _SCHEMA_SQLITE = """CREATE TABLE IF NOT EXISTS grading_logs (
 );"""
 
 
+_SETTINGS_SCHEMA = """CREATE TABLE IF NOT EXISTS tutor_settings (
+    username VARCHAR(50) PRIMARY KEY,
+    settings TEXT,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);"""
+
+
 def _cloud_sql_engine():
     from google.cloud.sql.connector import Connector, IPTypes
 
@@ -82,6 +89,7 @@ def init_connection_pool():
 
     with pool.connect() as c:
         c.execute(sqlalchemy.text(_SCHEMA_SQLITE if BACKEND == "sqlite" else _SCHEMA_PG))
+        c.execute(sqlalchemy.text(_SETTINGS_SCHEMA))
         c.commit()
     return pool
 
@@ -154,3 +162,27 @@ def get_admin_stats():
             db_conn,
         )
     return int(totals[0]), int(totals[1]), per_user, recent
+
+
+def get_tutor_settings(username):
+    """Saved marking settings for a tutor code (dict), or {}."""
+    import json
+    with get_db_connection() as c:
+        row = c.execute(sqlalchemy.text("SELECT settings FROM tutor_settings WHERE username = :u"),
+                        {"u": username}).fetchone()
+    try:
+        return json.loads(row[0]) if row and row[0] else {}
+    except Exception:
+        return {}
+
+
+def save_tutor_settings(username, settings):
+    import json
+    data = json.dumps(settings)
+    with get_db_connection() as c:
+        n = c.execute(sqlalchemy.text("UPDATE tutor_settings SET settings = :s, updated_at = CURRENT_TIMESTAMP WHERE username = :u"),
+                      {"s": data, "u": username}).rowcount
+        if not n:
+            c.execute(sqlalchemy.text("INSERT INTO tutor_settings (username, settings) VALUES (:u, :s)"),
+                      {"u": username, "s": data})
+        c.commit()

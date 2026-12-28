@@ -107,8 +107,62 @@ def _pdf_parts(paths):
     uploaded = [upload_to_gemini(p) for p in paths]
     return uploaded, uploaded
 
-def build_prompt(max_score_override=0, has_style=False):
+def normalize_q(label):
+    """'Q3(a)', 'q 3a', '3.a' -> '3a'."""
+    t = str(label or "").strip().lower()
+    t = re.sub(r"^(question|q)\s*", "", t)
+    return re.sub(r"[^0-9a-z]", "", t)
+
+
+def parse_skip_list(text):
+    """'Q3, 5b; Q7' -> ['3', '5b', '7']"""
+    out = []
+    for part in re.split(r"[,;\n]+", str(text or "")):
+        n = normalize_q(part)
+        if n and n not in out:
+            out.append(n)
+    return out
+
+
+def is_skipped(label, skip_list):
+    n = normalize_q(label)
+    for s in skip_list or []:
+        if n == s:
+            return True
+        # 'Q3' also covers 3a, 3b(i)...; '3' must not cover 31
+        if n.startswith(s) and not (s[-1].isdigit() and n[len(s)].isdigit()):
+            return True
+    return False
+
+
+def rules_text(settings):
+    """Teacher's marking rules (dict from the app) -> instruction text for the prompt."""
+    settings = settings or {}
+    lines = []
+    sp = settings.get("spelling", "scheme")
+    if sp == "ignore":
+        lines.append("Ignore spelling and grammar mistakes completely. Never deduct marks for them; judge only the content.")
+    elif sp == "deduct":
+        per = settings.get("spelling_penalty") or 1
+        cap = settings.get("spelling_cap") or 2
+        lines.append(f"Deduct {per:g} mark(s) for each spelling mistake in an answer, up to {cap:g} mark(s) per question, "
+                     "and say in the reason how many marks were lost for spelling.")
+    extra = str(settings.get("rules") or "").strip()
+    if extra:
+        lines.append(extra[:1500])
+    return "\n".join(f"- {l}" for l in lines)
+
+
+def build_prompt(max_score_override=0, has_style=False, settings=None):
     """The marking instructions, shared by the app and the batch/cost tools."""
+    settings = settings or {}
+    rules = rules_text(settings)
+    rules_instr = ("TEACHER'S MARKING RULES (follow these exactly; where they differ from the general rules below, "
+                   "these win):\n" + rules) if rules else ""
+    skip = parse_skip_list(settings.get("skip", ""))
+    skip_instr = ("QUESTIONS THE TEACHER HAS LEFT OUT: " + ", ".join("Q" + q for q in skip) +
+                  " (including all their parts). Do not mark them. Still list them, with status \"NOT MARKED\", "
+                  "score 0 and their usual max, and do not mention them as weaknesses.") if skip else ""
     # --- STYLE GUIDE ---
     style_instruction = "IMPORTANT: Adopt the TONE and STYLE of the provided 'Style Guide' PDF." if has_style else ""
 
@@ -129,6 +183,8 @@ def build_prompt(max_score_override=0, has_style=False):
 
     {max_score_instr}
     {style_instruction}
+    {rules_instr}
+    {skip_instr}
 
     GRADING LOGIC (MANDATORY):
 
@@ -181,7 +237,7 @@ def build_prompt(max_score_override=0, has_style=False):
                 "q": "Q1a",
                 "score": 0,
                 "max": 0,
-                "status": "CORRECT | PARTIAL | INCORRECT | UNATTEMPTED",
+                "status": "CORRECT | PARTIAL | INCORRECT | UNATTEMPTED | NOT MARKED",
                 "reason": "short explanation"
             }}
         ],
@@ -201,7 +257,7 @@ def build_prompt(max_score_override=0, has_style=False):
     return prompt
 
 
-def grade_submission(student_file_path, scheme_file_path, report_template_path=None, max_score_override=0):
+def grade_submission(student_file_path, scheme_file_path, report_template_path=None, max_score_override=0, settings=None):
     # 1. MODEL SELECTION
     #model = genai.GenerativeModel("gemini-2.5-pro")
     client = _ensure_configured()
@@ -209,7 +265,7 @@ def grade_submission(student_file_path, scheme_file_path, report_template_path=N
     # 2. Papers: student script, marking scheme, optional style sample
     paths = [student_file_path, scheme_file_path] + ([report_template_path] if report_template_path else [])
     parts, uploaded = _pdf_parts(paths)
-    prompt = build_prompt(max_score_override, has_style=bool(report_template_path))
+    prompt = build_prompt(max_score_override, has_style=bool(report_template_path), settings=settings)
 
     # 4. Generate
     try:
@@ -223,19 +279,19 @@ def grade_submission(student_file_path, scheme_file_path, report_template_path=N
                 pass
     
     tokens = getattr(getattr(response, "usage_metadata", None), "total_token_count", 0) or 0
-    return parse_model_output(response.text or "", tokens, max_score_override)
+    return parse_model_output(response.text or "", tokens, max_score_override, settings=settings)
 
 
-def build_contents_from_bytes(paper_bytes, scheme_bytes, style_bytes=None, max_score_override=0):
+def build_contents_from_bytes(paper_bytes, scheme_bytes, style_bytes=None, max_score_override=0, settings=None):
     """Same request as grade_submission, built from raw PDF bytes (used by the overnight batch)."""
     parts = [types.Part.from_bytes(data=paper_bytes, mime_type="application/pdf"),
              types.Part.from_bytes(data=scheme_bytes, mime_type="application/pdf")]
     if style_bytes:
         parts.append(types.Part.from_bytes(data=style_bytes, mime_type="application/pdf"))
-    return parts + [build_prompt(max_score_override, has_style=bool(style_bytes))]
+    return parts + [build_prompt(max_score_override, has_style=bool(style_bytes), settings=settings)]
 
 
-def parse_model_output(raw_text, tokens=0, max_score_override=0):
+def parse_model_output(raw_text, tokens=0, max_score_override=0, settings=None):
     """Turn the model's JSON into (score, report_text, tokens). Scores are added up here, not by the AI."""
     try:
         text = (raw_text or "").strip()
@@ -244,8 +300,13 @@ def parse_model_output(raw_text, tokens=0, max_score_override=0):
         if not text.startswith("{") and "{" in text:
             text = text[text.index("{"): text.rindex("}") + 1]
         data = json.loads(text.strip())
+        skip = parse_skip_list((settings or {}).get("skip", ""))
         for q in data.get("questions", []):
             q["score"] = max(0.0, min(_num(q.get("score")), _num(q.get("max")) or _num(q.get("score"))))
+            if skip and is_skipped(q.get("q"), skip):
+                # Enforced here in code, whatever the model returned: not marked, not counted.
+                q.update(score=0, max=0, status="NOT MARKED",
+                         reason="Left out by the teacher. Not counted in the total.")
         calculated_score = sum(_num(q.get("score")) for q in data.get("questions", []))
         if int(max_score_override) > 0:
             final_max = int(max_score_override)

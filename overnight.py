@@ -33,6 +33,7 @@ jobs = sa.Table(
     sa.Column("created_at", sa.DateTime),
     sa.Column("status", sa.String(20), default="queued"),   # queued, submitted, done, failed
     sa.Column("max_override", sa.Integer, default=0),
+    sa.Column("settings", sa.Text, nullable=True),            # JSON: teacher's marking rules
     sa.Column("scheme_enc", sa.LargeBinary, nullable=True),
     sa.Column("salt", sa.String(64)),
     sa.Column("batch_names", sa.Text, nullable=True),        # JSON list
@@ -91,7 +92,7 @@ def is_overnight_code(code):
 
 
 # ---------- app side ----------
-def queue_job(username, scheme_bytes, paper_list, max_override=0):
+def queue_job(username, scheme_bytes, paper_list, max_override=0, settings=None):
     """paper_list: [(filename, bytes)]. Returns the job id."""
     eng = _engine()
     salt = os.urandom(16).hex()
@@ -99,12 +100,20 @@ def queue_job(username, scheme_bytes, paper_list, max_override=0):
     with eng.begin() as c:
         res = c.execute(jobs.insert().values(
             username=username, created_at=_now(), status="queued", max_override=int(max_override or 0),
+            settings=json.dumps(settings or {}),
             scheme_enc=f.encrypt(scheme_bytes), salt=salt, model=OVERNIGHT_MODEL, n_papers=len(paper_list)))
         job_id = res.inserted_primary_key[0]
         c.execute(papers.insert(), [
             {"job_id": job_id, "filename": name, "paper_enc": f.encrypt(data), "status": "queued"}
             for name, data in paper_list])
     return job_id
+
+
+def _job_settings(job):
+    try:
+        return json.loads(job.settings or "{}")
+    except Exception:
+        return {}
 
 
 def queued_paper_count(username):
@@ -188,7 +197,7 @@ def submit_queued(log=print):
             names = []
             for chunk in chunks:
                 reqs = [types.InlinedRequest(
-                    contents=grader_engine.build_contents_from_bytes(data, scheme, None, job.max_override),
+                    contents=grader_engine.build_contents_from_bytes(data, scheme, None, job.max_override, settings=_job_settings(job)),
                     config=cfg, metadata={"paper_id": str(pid)}) for pid, data in chunk]
                 bj = client.batches.create(model=job.model or OVERNIGHT_MODEL, src=reqs,
                                            config={"display_name": f"eskwela-job-{job.id}"})
@@ -244,7 +253,7 @@ def collect_submitted(log=print):
                     continue
                 resp = ir.response
                 tokens = getattr(getattr(resp, "usage_metadata", None), "total_token_count", 0) or 0
-                score, feedback, tokens = grader_engine.parse_model_output(resp.text or "", tokens, job.max_override)
+                score, feedback, tokens = grader_engine.parse_model_output(resp.text or "", tokens, job.max_override, settings=_job_settings(job))
                 c.execute(papers.update().where(papers.c.id == pr.id).values(
                     status="done", score=score, feedback=feedback, tokens=tokens, paper_enc=None))
                 usage.append((pr.filename, score, feedback, tokens))
