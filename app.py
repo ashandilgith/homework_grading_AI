@@ -803,8 +803,8 @@ with tabs[0]:
     with st.expander(f"Papers with several photos ({len(ss.batch)} student{'s' if len(ss.batch) != 1 else ''} added)",
                      expanded=bool(ss.batch)):
         st.markdown('<div class="card-p">Add one student\'s pages, tap <b>Done, next student</b>, then do the next student. '
-                    + ("The AI puts each student's pages in the right order and reads upside-down pages, "
-                          "as long as the pages are numbered (handwritten numbers are fine)." if page_check_on()
+                    + ("The AI puts each student's pages in the right order and reads upside-down pages. "
+                          "It works best when the pages are numbered (handwritten is fine)." if page_check_on()
                        else "Pages are read in the order you add them.") + '</div>', unsafe_allow_html=True)
         bc1, bc2 = st.columns([3, 2])
         with bc1:
