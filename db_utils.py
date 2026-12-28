@@ -167,10 +167,11 @@ def get_admin_overrides():
     """{code: {limit_tokens, reset_at, disabled, note, display_name, model, keep_days, mode}} set from the Admin tab."""
     with init_connection_pool().connect() as c:
         rows = c.execute(sqlalchemy.text(
-            "SELECT username, limit_tokens, reset_at, disabled, note, display_name, model, keep_days, mode "
+            "SELECT username, limit_tokens, reset_at, disabled, note, display_name, model, keep_days, mode, updated_at "
             "FROM tutor_admin")).fetchall()
     return {r[0]: {"limit_tokens": r[1], "reset_at": r[2], "disabled": bool(r[3]), "note": r[4],
-                   "display_name": r[5], "model": r[6], "keep_days": r[7], "mode": r[8]} for r in rows}
+                   "display_name": r[5], "model": r[6], "keep_days": r[7], "mode": r[8], "updated_at": r[9]}
+            for r in rows}
 
 
 def admin_save_user(username, limit_tokens, model, keep_days, mode, display_name="", disabled=False):

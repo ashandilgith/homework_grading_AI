@@ -1507,6 +1507,8 @@ if show_admin:
                         st.session_state.adm_pick = st.session_state.pop("adm_pending")
                     if st.session_state.get("adm_msg"):
                         st.success(st.session_state.pop("adm_msg"))
+                    if st.session_state.get("adm_err"):
+                        st.error(st.session_state.pop("adm_err"))
                     NEW = "+ Add a new user"
                     if st.session_state.get("adm_pick") not in [NEW, *codes]:
                         st.session_state.adm_pick = NEW
@@ -1517,14 +1519,21 @@ if show_admin:
                         pr.update(units=10.0, model=RECOMMENDED_MODELS["economy"], keep_days=DEFAULT_KEEP_DAYS,
                                   mode="instant", display_name="", disabled=False)
                     model_ids = list(MODEL_CHOICES)
-                    with st.form(f"user_form_{pick}"):
+                    if not is_new:
+                        ov_now = ovs.get(pick) or {}
+                        st.caption(f"Saved now: {pr['units']:g} units, {pr['keep_days']} day(s), {pr['mode']}, "
+                                   f"{MODEL_CHOICES.get(pr['model'], pr['model'])}"
+                                   + (f" (last changed {local_time(ov_now.get('updated_at'))})" if ov_now.get('updated_at') else "")
+                                   + ". Change the fields below, then press Save user.")
+                    with st.form(f"user_form_{pick}", enter_to_submit=True):
                         f1, f2 = st.columns(2)
                         with f1:
                             new_code = st.text_input("Code", value="" if is_new else pick, disabled=not is_new,
                                                      placeholder="e.g. LEARNOVA")
                             new_name = st.text_input("Name shown to the user", value=pr["display_name"],
                                                      placeholder="e.g. Learnova Academy")
-                            new_units = st.number_input("Units allowed", min_value=0.0, step=1.0, value=float(pr["units"]))
+                            new_units = st.number_input("Units allowed", min_value=0.0, step=1.0, value=float(pr["units"]),
+                                                        key=f"adm_units_{pick}_{pr['units']}")
                             new_days = st.number_input("Days to keep students' uploaded files", min_value=1, max_value=14,
                                                        step=1, value=int(pr["keep_days"]),
                                                        help="For QR class uploads. Unmarked papers are deleted after this.")
@@ -1550,15 +1559,29 @@ if show_admin:
                         else:
                             try:
                                 if do_save:
-                                    db_utils.admin_save_user(code, round(new_units * UNIT_TOKENS), new_model, new_days,
+                                    want = round(new_units * UNIT_TOKENS)
+                                    print(f"[admin] save {code}: units={new_units} model={new_model} days={new_days} "
+                                          f"mode={new_mode} active={new_active}", flush=True)
+                                    db_utils.admin_save_user(code, want, new_model, new_days,
                                                              new_mode, new_name, disabled=not new_active)
-                                    st.session_state.adm_msg = f"Saved {code}."
+                                    got = (db_utils.get_admin_overrides().get(code) or {})
+                                    if int(got.get("limit_tokens") or -1) != want or got.get("model") != new_model \
+                                            or int(got.get("keep_days") or 0) != int(new_days) or got.get("mode") != new_mode:
+                                        print(f"[admin] save {code} NOT confirmed: {got}", flush=True)
+                                        st.session_state.adm_err = (f"{code} was not saved: the database still shows "
+                                                                    f"{(got.get('limit_tokens') or 0) / UNIT_TOKENS:g} units. "
+                                                                    "Please try again.")
+                                    else:
+                                        print(f"[admin] save {code} confirmed", flush=True)
+                                        st.session_state.adm_msg = (f"Saved {code}: {new_units:g} units, {new_days} day(s), "
+                                                                    f"{new_mode}. The user sees this on their next page load.")
                                 else:
                                     db_utils.admin_reset_usage(code)
                                     st.session_state.adm_msg = f"{code}: usage reset to 0."
                                 st.session_state.adm_pending = code
                                 st.rerun()
                             except Exception as e:
+                                print(f"[admin] save {code} failed: {e!r}", flush=True)
                                 st.error(f"Could not save: {e}")
                     if new_mode == "overnight" and not (overnight and overnight.enabled()):
                         st.warning("Overnight marking isn't running yet: its scheduled job and secrets are not set up on GitHub.")
