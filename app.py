@@ -552,6 +552,25 @@ def to_pdf_bytes(files):
     return out.getvalue()
 
 
+MAX_PAGES = 8   # one paper = up to 8 pages (package rule)
+
+
+def make_thumbs(files, h=160):
+    """Small JPEG previews of the photo pages (PDF pages are not previewed)."""
+    from PIL import Image, ImageOps
+    out = []
+    for f in files:
+        if not f.name.lower().endswith(IMG_TYPES):
+            continue
+        try:
+            im = ImageOps.exif_transpose(Image.open(io.BytesIO(bytes(f.getbuffer())))).convert("RGB")
+            im.thumbnail((h, h))
+            b = io.BytesIO(); im.save(b, "JPEG", quality=70); out.append(b.getvalue())
+        except Exception:
+            pass
+    return out
+
+
 APP_SETTINGS_KEY = "__app__"   # app-wide switches, stored in tutor_settings under this reserved name
 
 
@@ -623,7 +642,7 @@ def render_student_upload(token):
     pin = st.text_input("Your PIN (from your teacher)", max_chars=8)
     files = st.file_uploader("Photos or PDF of your answer pages", type=["pdf", *IMG_TYPES],
                              accept_multiple_files=True,
-                             help="Write your name on every page. Take photos flat, in good light.")
+                             help="Write your name and a page number on every page. Take photos flat, in good light.")
     order = []
     if files:
         st.markdown("**Check the page order.** Change the numbers if a page is in the wrong place.")
@@ -768,16 +787,8 @@ with tabs[0]:
                                             accept_multiple_files=True, label_visibility="collapsed")
     with c2:
         with st.container(border=True):
-            st.markdown('<div class="card-h"><span class="n">2</span><b>Student papers</b></div><div class="card-p">One PDF or photo per student. Add the whole class.</div>', unsafe_allow_html=True)
+            st.markdown('<div class="card-h"><span class="n">2</span><b>Student papers</b></div><div class="card-p">One PDF or photo per student. Several photos per student? Use "Papers with several photos" below.</div>', unsafe_allow_html=True)
             raw_files = st.file_uploader("Student papers (PDF or photos)", type=["pdf", *IMG_TYPES], accept_multiple_files=True, label_visibility="collapsed")
-            one_student = False
-            if raw_files and sum(f.name.lower().endswith(IMG_TYPES) for f in raw_files) > 1:
-                one_student = st.checkbox("These photos are one student's pages",
-                                          help="Tick this if all the photos are pages of one answer paper. "
-                                               + ("The AI works out the right page order and reads upside-down pages, "
-                                                  "and the report says if it reordered them. " if page_check_on()
-                                                  else "Pages are read in the order you add them. ")
-                                               + "Otherwise each photo is marked as a separate student.")
     with c3:
         with st.container(border=True):
             st.markdown('<div class="card-h"><span class="n">3</span><b>Options</b></div><div class="card-p">Leave at 0 to read total marks from the scheme.</div>', unsafe_allow_html=True)
@@ -785,6 +796,50 @@ with tabs[0]:
             uploaded_template = None
             if st.checkbox("Match the tone of a sample report"):
                 uploaded_template = st.file_uploader("Sample report (PDF)", type=["pdf"])
+
+    # Papers photographed as several pages: build them one student at a time
+    ss = st.session_state
+    ss.setdefault("batch", []); ss.setdefault("bk", 0)
+    with st.expander(f"Papers with several photos ({len(ss.batch)} student{'s' if len(ss.batch) != 1 else ''} added)",
+                     expanded=bool(ss.batch)):
+        st.markdown('<div class="card-p">Add one student\'s pages, tap <b>Done, next student</b>, then do the next student. '
+                    + ("The AI puts each student's pages in the right order and reads upside-down pages, "
+                          "as long as the pages are numbered (handwritten numbers are fine)." if page_check_on()
+                       else "Pages are read in the order you add them.") + '</div>', unsafe_allow_html=True)
+        bc1, bc2 = st.columns([3, 2])
+        with bc1:
+            bfiles = st.file_uploader(f"Pages for student {len(ss.batch) + 1} (photos or PDF)", type=["pdf", *IMG_TYPES],
+                                      accept_multiple_files=True, key=f"bpages_{ss.bk}")
+        with bc2:
+            bname = st.text_input("Student name (optional)", key=f"bname_{ss.bk}",
+                                  placeholder="Leave empty to read it from the paper")
+            done = st.button("Done, next student", type="primary", disabled=not bfiles, use_container_width=True)
+        if bfiles:
+            thumbs_now = [f for f in bfiles if f.name.lower().endswith(IMG_TYPES)]
+            if thumbs_now:
+                st.image([bytes(f.getbuffer()) for f in thumbs_now[:MAX_PAGES]], width=90)
+        if done and bfiles:
+            try:
+                pdf = to_pdf_bytes(bfiles)
+                pages = pdf_page_count(pdf)
+                if pages > MAX_PAGES:
+                    st.error(f"That's {pages} pages. One paper can have up to {MAX_PAGES} pages.")
+                else:
+                    ss.batch.append({"name": bname.strip(), "pdf": pdf, "pages": pages,
+                                     "thumbs": make_thumbs(bfiles)})
+                    ss.bk += 1
+                    st.rerun()
+            except Exception as e:
+                st.error(f"Could not read those pages: {e}")
+        for i, b in enumerate(ss.batch):
+            r1, r2, r3 = st.columns([2, 5, 1])
+            r1.markdown(f"**{i + 1}. {esc(b['name']) or 'Name from paper'}**  \n{b['pages']} page{'s' if b['pages'] != 1 else ''}")
+            if b["thumbs"]:
+                r2.image(b["thumbs"], width=48)
+            if r3.button("Remove", key=f"brm_{i}_{ss.bk}"):
+                ss.batch.pop(i); st.rerun()
+        if ss.batch and st.button("Clear all students", key="bclear"):
+            ss.batch = []; ss.bk += 1; st.rerun()
 
     # Teacher's marking rules, remembered per tutor code
     if is_authorized and st.session_state.get("settings_for") != tutor_input:
@@ -830,13 +885,11 @@ with tabs[0]:
     uploaded_files = []
     if raw_files:
         try:
-            if one_student:
-                first = raw_files[0].name.rsplit(".", 1)[0]
-                uploaded_files = [(first + ".pdf", to_pdf_bytes(raw_files))]
-            else:
-                uploaded_files = [(f.name, to_pdf_bytes([f])) for f in raw_files]
+            uploaded_files = [(f.name, to_pdf_bytes([f]), False, "") for f in raw_files]
         except Exception as e:
             st.error(f"Could not read one of the papers: {e}")
+    for i, b in enumerate(ss.batch):
+        uploaded_files.append((b["name"] or f"Student {i + 1} ({b['pages']} pages)", b["pdf"], b["pages"] > 1, b["name"]))
 
     st.write("")
     n = len(uploaded_files or [])
@@ -871,8 +924,8 @@ with tabs[0]:
             try:
                 job_id = overnight.queue_job(
                     tutor_input, uploaded_scheme,
-                    uploaded_files, max_score_input,
-                    settings={**current_settings(), "check_pages": bool(one_student) and page_check_on()})
+                    [(lab, data) for lab, data, _m, _n in uploaded_files], max_score_input,
+                    settings={**current_settings(), "check_pages": any(m for _l, _d, m, _n in uploaded_files) and page_check_on()})
                 st.success(f"Queued {n} paper{'s' if n != 1 else ''} (batch #{job_id}). "
                            f"Reports will be ready by {overnight.READY_TEXT}. Papers are stored encrypted "
                            "and deleted once they are marked.")
@@ -931,7 +984,8 @@ with tabs[0]:
                 f.write(uploaded_template.getbuffer())
 
         progress = st.progress(0.0, text="Starting…")
-        for i, (student_name, student_bytes) in enumerate(uploaded_files):
+        pc_on = page_check_on()
+        for i, (student_name, student_bytes, multi, typed_name) in enumerate(uploaded_files):
             progress.progress(i / n, text=f"Marking {student_name} ({i + 1} of {n})…")
             student_path = os.path.join(workdir, f"student_{i}.pdf")
             with open(student_path, "wb") as f:
@@ -940,9 +994,15 @@ with tabs[0]:
             try:
                 score, feedback, tokens = grader_engine.grade_submission(
                     student_path, scheme_path, template_path, max_score_override=max_score_input,
-                    settings={**current_settings(), "check_pages": bool(one_student) and page_check_on()}
+                    settings={**current_settings(), "check_pages": bool(multi) and pc_on}
                 )
                 name, total = parse_report_header(feedback)
+                note = ""
+                if typed_name:
+                    feedback = feedback.replace(f"**Student Name:** {name}", f"**Student Name:** {typed_name}", 1)
+                    if class_uploads and class_uploads.name_matches(typed_name, name) is False:
+                        note = f"The name on the paper looks like '{name}', not {typed_name}. Please check."
+                    name = typed_name
                 pdf_path = create_pdf_report(feedback, student_name, workdir)
                 with open(pdf_path, "rb") as fh:
                     pdf_bytes = fh.read()
@@ -957,7 +1017,7 @@ with tabs[0]:
                         db_utils.save_grade(tutor_input, student_name, score, feedback, url, tokens)
                     except Exception:
                         pass
-                row.update(ok=True, name=name, score=float(score), total=total, feedback=feedback,
+                row.update(ok=True, name=name, note=note, score=float(score), total=total, feedback=feedback,
                            pdf=pdf_bytes, pdf_name=os.path.basename(pdf_path), tokens=tokens,
                            format_error=feedback.startswith("**Formatting Error"))
             except Exception as e:
@@ -1015,6 +1075,8 @@ with tabs[0]:
             with st.expander(f"{r['name']}  ·  {r['score']:g} / {r['total']:g}  ·  {r['file']}"):
                 if r.get("format_error"):
                     st.warning("The AI's answer came back in an unexpected format. Try this paper again.")
+                if r.get("note"):
+                    st.warning(r["note"])
                 po = re.search(r"\*\*Page order:\*\*\s*(.+)", r["feedback"])
                 if po:
                     st.info("Page order: " + po.group(1).strip())
