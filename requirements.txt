@@ -10,3 +10,4 @@ Pillow
 watchdog
 fpdf
 cryptography
+pypdf

@@ -476,6 +476,44 @@ def load_settings(code):
     return out
 
 
+IMG_TYPES = ("jpg", "jpeg", "png")
+
+
+def images_to_pdf(blobs):
+    """Phone photos (JPG/PNG bytes) -> one PDF, one page per photo, EXIF rotation applied."""
+    from PIL import Image, ImageOps
+    pages = []
+    for b in blobs:
+        im = ImageOps.exif_transpose(Image.open(io.BytesIO(b))).convert("RGB")
+        if max(im.size) > 2400:  # keep requests small; still very readable
+            im.thumbnail((2400, 2400))
+        pages.append(im)
+    out = io.BytesIO()
+    pages[0].save(out, "PDF", save_all=True, append_images=pages[1:], resolution=200)
+    return out.getvalue()
+
+
+def to_pdf_bytes(files):
+    """Uploaded files (PDFs and/or photos) -> one PDF's bytes."""
+    files = list(files)
+    pdfs = [f for f in files if not f.name.lower().endswith(IMG_TYPES)]
+    imgs = [bytes(f.getbuffer()) for f in files if f.name.lower().endswith(IMG_TYPES)]
+    if len(files) == 1 and pdfs:
+        return bytes(pdfs[0].getbuffer())
+    if not pdfs:
+        return images_to_pdf(imgs)
+    from pypdf import PdfReader, PdfWriter
+    w = PdfWriter()
+    for f in files:
+        data = bytes(f.getbuffer())
+        if f.name.lower().endswith(IMG_TYPES):
+            data = images_to_pdf([data])
+        for pg in PdfReader(io.BytesIO(data)).pages:
+            w.add_page(pg)
+    out = io.BytesIO(); w.write(out)
+    return out.getvalue()
+
+
 def current_settings():
     ss = st.session_state
     return {"spelling": ss.get("set_spelling", "scheme"), "spelling_penalty": ss.get("set_penalty", 1),
@@ -511,7 +549,7 @@ with st.sidebar:
                 st.error("Your credits have run out. Top up to keep marking.")
             else:
                 is_authorized = True
-                if papers_left < 10:
+                if papers_left < 3 or used_tokens > 0.8 * limit:
                     st.warning("Running low on credits.")
         else:
             st.error("We couldn't find that tutor code.")
@@ -567,12 +605,18 @@ with tabs[0]:
     c1, c2, c3 = st.columns(3)
     with c1:
         with st.container(border=True):
-            st.markdown('<div class="card-h"><span class="n">1</span><b>Marking scheme</b></div><div class="card-p">The PDF you mark from, with marks per question.</div>', unsafe_allow_html=True)
-            uploaded_scheme = st.file_uploader("Marking scheme (PDF)", type=["pdf"], label_visibility="collapsed")
+            st.markdown('<div class="card-h"><span class="n">1</span><b>Marking scheme</b></div><div class="card-p">The PDF or photos you mark from, with marks per question.</div>', unsafe_allow_html=True)
+            scheme_files = st.file_uploader("Marking scheme (PDF or photos)", type=["pdf", *IMG_TYPES],
+                                            accept_multiple_files=True, label_visibility="collapsed")
     with c2:
         with st.container(border=True):
-            st.markdown('<div class="card-h"><span class="n">2</span><b>Student papers</b></div><div class="card-p">One PDF per student. Add the whole class.</div>', unsafe_allow_html=True)
-            uploaded_files = st.file_uploader("Student papers (PDF)", type=["pdf"], accept_multiple_files=True, label_visibility="collapsed")
+            st.markdown('<div class="card-h"><span class="n">2</span><b>Student papers</b></div><div class="card-p">One PDF or photo per student. Add the whole class.</div>', unsafe_allow_html=True)
+            raw_files = st.file_uploader("Student papers (PDF or photos)", type=["pdf", *IMG_TYPES], accept_multiple_files=True, label_visibility="collapsed")
+            one_student = False
+            if raw_files and sum(f.name.lower().endswith(IMG_TYPES) for f in raw_files) > 1:
+                one_student = st.checkbox("These photos are one student's pages",
+                                          help="Tick this if all the photos are pages of one answer paper. "
+                                               "Otherwise each photo is marked as a separate student.")
     with c3:
         with st.container(border=True):
             st.markdown('<div class="card-h"><span class="n">3</span><b>Options</b></div><div class="card-p">Leave at 0 to read total marks from the scheme.</div>', unsafe_allow_html=True)
@@ -615,6 +659,24 @@ with tabs[0]:
         else:
             info_col.caption("Applies to every paper in this batch.")
 
+    # Turn photos into PDFs; keep (name, bytes) pairs for marking
+    uploaded_scheme = None
+    if scheme_files:
+        try:
+            uploaded_scheme = to_pdf_bytes(scheme_files)
+        except Exception as e:
+            st.error(f"Could not read the marking scheme: {e}")
+    uploaded_files = []
+    if raw_files:
+        try:
+            if one_student:
+                first = raw_files[0].name.rsplit(".", 1)[0]
+                uploaded_files = [(first + ".pdf", to_pdf_bytes(raw_files))]
+            else:
+                uploaded_files = [(f.name, to_pdf_bytes([f])) for f in raw_files]
+        except Exception as e:
+            st.error(f"Could not read one of the papers: {e}")
+
     st.write("")
     n = len(uploaded_files or [])
     ready = is_authorized and uploaded_scheme is not None and n > 0 and grader_engine is not None
@@ -647,8 +709,8 @@ with tabs[0]:
         else:
             try:
                 job_id = overnight.queue_job(
-                    tutor_input, bytes(uploaded_scheme.getbuffer()),
-                    [(f.name, bytes(f.getbuffer())) for f in uploaded_files], max_score_input,
+                    tutor_input, uploaded_scheme,
+                    uploaded_files, max_score_input,
                     settings=current_settings())
                 st.success(f"Queued {n} paper{'s' if n != 1 else ''} (batch #{job_id}). "
                            f"Reports will be ready by {overnight.READY_TEXT}. Papers are stored encrypted "
@@ -700,7 +762,7 @@ with tabs[0]:
         workdir = tempfile.mkdtemp(prefix="eskwela_")
         scheme_path = os.path.join(workdir, "scheme.pdf")
         with open(scheme_path, "wb") as f:
-            f.write(uploaded_scheme.getbuffer())
+            f.write(uploaded_scheme)
         template_path = None
         if uploaded_template:
             template_path = os.path.join(workdir, "template.pdf")
@@ -708,30 +770,30 @@ with tabs[0]:
                 f.write(uploaded_template.getbuffer())
 
         progress = st.progress(0.0, text="Starting…")
-        for i, student_file in enumerate(uploaded_files):
-            progress.progress(i / n, text=f"Marking {student_file.name} ({i + 1} of {n})…")
+        for i, (student_name, student_bytes) in enumerate(uploaded_files):
+            progress.progress(i / n, text=f"Marking {student_name} ({i + 1} of {n})…")
             student_path = os.path.join(workdir, f"student_{i}.pdf")
             with open(student_path, "wb") as f:
-                f.write(student_file.getbuffer())
-            row = {"file": student_file.name, "ok": False}
+                f.write(student_bytes)
+            row = {"file": student_name, "ok": False}
             try:
                 score, feedback, tokens = grader_engine.grade_submission(
                     student_path, scheme_path, template_path, max_score_override=max_score_input,
                     settings=current_settings()
                 )
                 name, total = parse_report_header(feedback)
-                pdf_path = create_pdf_report(feedback, student_file.name, workdir)
+                pdf_path = create_pdf_report(feedback, student_name, workdir)
                 with open(pdf_path, "rb") as fh:
                     pdf_bytes = fh.read()
                 url = ""
                 if storage_utils:
                     try:
-                        url = storage_utils.upload_file(student_file, student_file.name)
+                        url = storage_utils.upload_file(io.BytesIO(student_bytes), student_name)
                     except Exception:
                         url = ""
                 if db_utils:
                     try:
-                        db_utils.save_grade(tutor_input, student_file.name, score, feedback, url, tokens)
+                        db_utils.save_grade(tutor_input, student_name, score, feedback, url, tokens)
                     except Exception:
                         pass
                 row.update(ok=True, name=name, score=float(score), total=total, feedback=feedback,
