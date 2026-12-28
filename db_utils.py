@@ -36,6 +36,15 @@ _SCHEMA_SQLITE = """CREATE TABLE IF NOT EXISTS grading_logs (
 );"""
 
 
+_ADMIN_SCHEMA = """CREATE TABLE IF NOT EXISTS tutor_admin (
+    username VARCHAR(50) PRIMARY KEY,
+    limit_tokens BIGINT,
+    reset_at TIMESTAMP,
+    disabled INT DEFAULT 0,
+    note TEXT,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);"""
+
 _SETTINGS_SCHEMA = """CREATE TABLE IF NOT EXISTS tutor_settings (
     username VARCHAR(50) PRIMARY KEY,
     settings TEXT,
@@ -90,6 +99,7 @@ def init_connection_pool():
     with pool.connect() as c:
         c.execute(sqlalchemy.text(_SCHEMA_SQLITE if BACKEND == "sqlite" else _SCHEMA_PG))
         c.execute(sqlalchemy.text(_SETTINGS_SCHEMA))
+        c.execute(sqlalchemy.text(_ADMIN_SCHEMA))
         c.commit()
     return pool
 
@@ -114,15 +124,49 @@ def save_grade(tutor_name, filename, score, feedback, file_url, tokens_used=0):
 
 
 def get_tutor_usage(username):
-    """Returns (total tokens used, papers graded) for a tutor."""
+    """Returns (tokens used, papers graded) for a tutor since their last admin reset."""
+    ov = get_admin_overrides().get(username, {})
+    since = ov.get("reset_at")
+    q = "SELECT COALESCE(SUM(tokens_used), 0), COUNT(*) FROM grading_logs WHERE username = :u"
+    params = {"u": username}
+    if since:
+        q += " AND timestamp >= :since"
+        params["since"] = since
     with init_connection_pool().connect() as db_conn:
-        row = db_conn.execute(
-            sqlalchemy.text(
-                "SELECT COALESCE(SUM(tokens_used), 0), COUNT(*) FROM grading_logs WHERE username = :u"
-            ),
-            {"u": username},
-        ).fetchone()
+        row = db_conn.execute(sqlalchemy.text(q), params).fetchone()
     return int(row[0] or 0), int(row[1] or 0)
+
+
+def get_admin_overrides():
+    """{code: {limit_tokens, reset_at, disabled, note}} set from the Admin tab."""
+    with init_connection_pool().connect() as c:
+        rows = c.execute(sqlalchemy.text(
+            "SELECT username, limit_tokens, reset_at, disabled, note FROM tutor_admin")).fetchall()
+    return {r[0]: {"limit_tokens": r[1], "reset_at": r[2], "disabled": bool(r[3]), "note": r[4]} for r in rows}
+
+
+def _upsert_admin(username, **fields):
+    cols = ", ".join(f"{k} = :{k}" for k in fields)
+    with init_connection_pool().connect() as c:
+        n = c.execute(sqlalchemy.text(f"UPDATE tutor_admin SET {cols}, updated_at = CURRENT_TIMESTAMP WHERE username = :u"),
+                      {"u": username, **fields}).rowcount
+        if not n:
+            keys = ", ".join(["username", *fields]); vals = ", ".join([":u", *[f":{k}" for k in fields]])
+            c.execute(sqlalchemy.text(f"INSERT INTO tutor_admin ({keys}) VALUES ({vals})"), {"u": username, **fields})
+        c.commit()
+
+
+def admin_set_limit(username, limit_tokens, note=None):
+    _upsert_admin(username, limit_tokens=int(limit_tokens), disabled=0, note=note)
+
+
+def admin_reset_usage(username):
+    import datetime
+    _upsert_admin(username, reset_at=datetime.datetime.utcnow())
+
+
+def admin_set_disabled(username, disabled=True):
+    _upsert_admin(username, disabled=1 if disabled else 0)
 
 
 def get_tutor_history(username, limit=200):

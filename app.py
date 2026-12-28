@@ -214,7 +214,7 @@ div[data-testid="stColumn"] div[data-testid="stVerticalBlock"]:has(> div .card-h
 # ---------------------------------------------------------------------------
 # HELPERS
 # ---------------------------------------------------------------------------
-def get_authorized_users():
+def get_secret_quotas():
     """Parses TUTOR_QUOTAS='user:token_limit,user2:token_limit' into a dict."""
     users = {}
     for entry in os.environ.get("TUTOR_QUOTAS", "").split(","):
@@ -224,6 +224,26 @@ def get_authorized_users():
                 users[name.strip()] = int(limit.strip())
             except ValueError:
                 pass
+    return users
+
+
+def get_overrides():
+    if not db_utils:
+        return {}
+    try:
+        return db_utils.get_admin_overrides()
+    except Exception:
+        return {}
+
+
+def get_authorized_users():
+    """Codes from Secrets, plus codes and limits set in the Admin tab (Admin wins)."""
+    users = get_secret_quotas()
+    for code, ov in get_overrides().items():
+        if ov.get("disabled"):
+            users.pop(code, None)
+        elif ov.get("limit_tokens"):
+            users[code] = int(ov["limit_tokens"])
     return users
 
 
@@ -952,8 +972,37 @@ if show_admin:
                     st.dataframe(per_user, use_container_width=True, hide_index=True)
                     st.markdown("#### Recent")
                     st.dataframe(recent, use_container_width=True, hide_index=True)
-                    st.markdown("#### Quotas (from TUTOR_QUOTAS)")
-                    st.json(authorized_users)
+                    st.markdown("#### Codes and limits")
+                    st.caption("Limits are in papers (about %s tokens each). Codes and limits set here override Secrets. "
+                               "Note: on the free host without a database, changes here are lost when the app restarts."
+                               % f"{AVG_TOKENS_PER_PAPER:,}")
+                    secret_q = get_secret_quotas(); ovs = get_overrides()
+                    rows = []
+                    for code in sorted(set(secret_q) | set(ovs)):
+                        ov = ovs.get(code, {})
+                        lim = ov.get("limit_tokens") or secret_q.get(code, 0)
+                        used, done = get_usage(code)
+                        rows.append({"code": code, "source": "admin" if ov.get("limit_tokens") else "secrets",
+                                     "limit (papers)": round(lim / AVG_TOKENS_PER_PAPER, 1),
+                                     "papers since reset": done, "tokens since reset": used,
+                                     "last reset": ov.get("reset_at") or "", "disabled": bool(ov.get("disabled"))})
+                    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+                    a1, a2 = st.columns([2, 3])
+                    with a1:
+                        code = st.text_input("Code", placeholder="e.g. LEARNOVA (or a new code)").strip()
+                        papers = st.number_input("Papers allowed", min_value=0, value=5, step=1)
+                    with a2:
+                        st.write("")
+                        b1, b2, b3 = st.columns(3)
+                        if b1.button("Save limit", disabled=not code):
+                            db_utils.admin_set_limit(code, papers * AVG_TOKENS_PER_PAPER)
+                            st.success(f"{code}: {papers} papers.")
+                        if b2.button("Reset usage", disabled=not code):
+                            db_utils.admin_reset_usage(code)
+                            st.success(f"{code}: usage reset to 0.")
+                        if b3.button("Disable code", disabled=not code):
+                            db_utils.admin_set_disabled(code, True)
+                            st.success(f"{code} disabled.")
                 except Exception as e:
                     st.error(f"Database error: {e}")
         elif pw:
