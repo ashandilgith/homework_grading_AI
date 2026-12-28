@@ -1,0 +1,62 @@
+name: Delete old student uploads
+
+# Every day, deletes the paper (the photos/PDF) of any class-upload submission that was not marked
+# within 24 hours. The row stays, marked "expired", so the teacher sees who needs to send again.
+# Marked papers are already deleted by the app the moment they are marked.
+#
+# Needs one repository secret: DATABASE_URL (the same Supabase connection string as in Streamlit Secrets).
+# Scheduled workflows only run from the default branch (main), so this file must be on main.
+
+on:
+  schedule:
+    - cron: "30 20 * * *"    # 2:00 AM Sri Lanka time, every day
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: "Delete unmarked papers older than this many hours"
+        default: "24"
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: pip install psycopg2-binary
+      - name: Delete unmarked papers older than the limit
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          KEEP_HOURS: ${{ github.event.inputs.hours || '24' }}
+        run: |
+          python - <<'PY'
+          import json, os, sys
+          import psycopg2
+
+          url = os.environ.get("DATABASE_URL", "").strip()
+          if not url:
+              sys.exit("DATABASE_URL secret is not set (repo Settings > Secrets and variables > Actions).")
+          url = url.replace("postgresql+pg8000://", "postgresql://").replace("postgres+pg8000://", "postgresql://")
+          if "sslmode=" not in url:
+              url += ("&" if "?" in url else "?") + "sslmode=require"
+          hours = int(os.environ.get("KEEP_HOURS") or 24)
+          note = json.dumps(["Deleted unmarked after 24 hours - ask the student to send it again"])
+
+          conn = psycopg2.connect(url)
+          try:
+              with conn, conn.cursor() as cur:
+                  cur.execute("SELECT to_regclass('public.class_submissions')")
+                  if cur.fetchone()[0] is None:
+                      print("No class uploads table yet - nothing to delete.")
+                      sys.exit(0)
+                  # created_at is stored in UTC without a time zone (the app uses utcnow())
+                  cur.execute(
+                      """UPDATE class_submissions
+                         SET paper_enc = NULL, status = 'expired', flags = %s
+                         WHERE paper_enc IS NOT NULL
+                           AND created_at < (NOW() AT TIME ZONE 'UTC') - make_interval(hours => %s)""",
+                      (note, hours))
+                  print(f"Deleted {cur.rowcount} unmarked paper(s) older than {hours} hours.")
+                  cur.execute("SELECT COUNT(*) FROM class_submissions WHERE paper_enc IS NOT NULL")
+                  print(f"Papers still waiting to be marked: {cur.fetchone()[0]}")
+          finally:
+              conn.close()
+          PY
