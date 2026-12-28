@@ -746,27 +746,28 @@ with st.sidebar:
             used_tokens, papers_done = get_usage(tutor_input)
             # Counted in full-paper units (AVG_TOKENS_PER_PAPER each), the same unit the Admin limits use,
             # so a 10-paper limit shows 10. Short uploads (one question) use part of a unit.
-            papers_left = max(int((limit - used_tokens) // max(AVG_TOKENS_PER_PAPER, 1)), 0)
-            if overnight and overnight.is_overnight_code(tutor_input) and overnight.enabled():
+            papers_left = max(int((limit - used_tokens) // max(UNIT_TOKENS, 1)), 0)   # whole units, used for checks
+            if overnight and profile["mode"] == "overnight" and overnight.enabled():
                 try:
                     papers_left = max(papers_left - overnight.queued_paper_count(tutor_input), 0)
                 except Exception:
                     pass
             st.session_state.papers_left = papers_left
-            st.progress(min(used_tokens / limit, 1.0) if limit else 1.0)
-            st.markdown(f"**About {papers_left:,} papers left**")
-            st.caption(f"{papers_done:,} papers marked so far")
+            # Units and usage are shown once, in the My account tab
             if used_tokens >= limit:
-                st.error("Your credits have run out. Top up to keep marking.")
+                st.error("Your units have run out. Top up to keep marking.")
             else:
                 is_authorized = True
-                if papers_left < 3 or used_tokens > 0.8 * limit:
-                    st.warning("Running low on credits.")
+                left_units = (limit - used_tokens) / UNIT_TOKENS
+                if left_units < 3 or used_tokens > 0.8 * limit:
+                    st.warning(f"Running low: {left_units:,.1f} units left.")
+                else:
+                    st.caption("Code accepted. Units and usage are in the My account tab.")
         else:
             st.error("We couldn't find that tutor code.")
 
     st.markdown("---")
-    st.markdown("**Need a code or more credits?**")
+    st.markdown("**Need a code or more units?**")
     st.markdown(contact_line())
     st.markdown("---")
     st.caption("Papers are sent to Google Gemini for marking and are not kept by Eskwela after your reports are made.")
@@ -953,7 +954,7 @@ with tabs[0]:
         if not overnight.enabled():
             st.error("Overnight marking isn't switched on yet. " + contact_line())
         elif n > st.session_state.get("papers_left", 0):
-            st.error(f"That's more papers than your pack has left ({st.session_state.get('papers_left', 0)}). " + contact_line())
+            st.error(f"That's more papers than you have units left ({st.session_state.get('papers_left', 0)}). " + contact_line())
         else:
             try:
                 job_id = overnight.queue_job(
@@ -1332,7 +1333,7 @@ with tabs[3]:
             go = st.button(f"Mark {len(to_mark)} paper{'s' if len(to_mark) != 1 else ''}", type="primary",
                            disabled=not (to_mark and cscheme and grader_engine is not None))
             if go and len(to_mark) > left:
-                st.error(f"That's more papers than your code has left ({left}). " + contact_line())
+                st.error(f"That's more papers than you have units left ({left}). " + contact_line())
             elif go:
                 workdir = tempfile.mkdtemp(prefix="eskwela_cls_")
                 sch = os.path.join(workdir, "scheme.pdf")
