@@ -1015,6 +1015,14 @@ with tabs[0]:
             with st.expander(f"{r['name']}  ·  {r['score']:g} / {r['total']:g}  ·  {r['file']}"):
                 if r.get("format_error"):
                     st.warning("The AI's answer came back in an unexpected format. Try this paper again.")
+                po = re.search(r"\*\*Page order:\*\*\s*(.+)", r["feedback"])
+                if po:
+                    st.info("Page order: " + po.group(1).strip())
+                pc = re.search(r"\*\*Page check:\*\*\s*(.+)", r["feedback"])
+                if pc:
+                    st.warning("Page check: " + pc.group(1).strip())
+                if (po or pc):
+                    st.caption("Only you see this note. It is not in the student's PDF report.")
                 qs = parse_questions(r["feedback"])
                 if qs:
                     qrows = "".join(
