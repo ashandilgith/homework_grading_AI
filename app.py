@@ -263,6 +263,38 @@ def get_authorized_users():
     return users
 
 
+# Models the Admin tab can give a tutor code. Recommended: economy = gemini-3.5-flash-lite, premium = gemini-3.1-pro-preview.
+MODEL_CHOICES = {
+    "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite (economy, recommended)",
+    "gemini-3.1-flash-lite": "Gemini 3.1 Flash-Lite (economy, older)",
+    "gemini-3.8-flash": "Gemini 3.8 Flash (middle)",
+    "gemini-3.1-pro-preview": "Gemini 3.1 Pro (premium / accurate, recommended)",
+    "gpt-6-luna": "OpenAI GPT-6 Luna (low cost, untested)",
+    "gpt-6-sol": "OpenAI GPT-6 Sol (high cost, untested)",
+}
+RECOMMENDED_MODELS = {"economy": "gemini-3.5-flash-lite", "premium": "gemini-3.1-pro-preview"}
+DEFAULT_KEEP_DAYS = 1
+UNIT_TOKENS = AVG_TOKENS_PER_PAPER   # 1 unit = 55,000 tokens, about one typical paper
+
+
+def get_profile(code):
+    """Everything the Admin tab sets for a tutor code, with defaults for codes that only exist in Secrets."""
+    ov = get_overrides().get(code, {}) if code else {}
+    lim = ov.get("limit_tokens") or get_secret_quotas().get(code, 0)
+    env_overnight = bool(overnight and code and overnight.is_overnight_code(code))
+    return {
+        "code": code,
+        "display_name": ov.get("display_name") or "",
+        "limit_tokens": int(lim or 0),
+        "units": round((lim or 0) / UNIT_TOKENS, 2),
+        "model": ov.get("model") or os.environ.get("GEMINI_MODEL", RECOMMENDED_MODELS["economy"]),
+        "keep_days": int(ov.get("keep_days") or DEFAULT_KEEP_DAYS),
+        "mode": ov.get("mode") or ("overnight" if env_overnight else "instant"),
+        "disabled": bool(ov.get("disabled")),
+        "in_admin": bool(ov),
+    }
+
+
 def get_usage(username):
     if not db_utils:
         return 0, 0
@@ -689,7 +721,7 @@ def render_student_upload(token):
         st.session_state.sent_msg = (f"Thanks, {labels[sid].split('  (')[0]}. Your {n} page{'s' if n != 1 else ''} "
                                      "reached your teacher. You can close this page.")
         st.rerun()
-    st.caption("Your paper goes only to your teacher, is stored encrypted, and is deleted once it's marked (or after 24 hours if it isn't).")
+    st.caption("Your paper goes only to your teacher, is stored encrypted, and is deleted once it's marked (or after a few days if it isn't).")
 
 
 _class_token = st.query_params.get("class")
@@ -707,6 +739,7 @@ with st.sidebar:
     st.session_state.tutor = tutor_input
 
     is_authorized = False
+    profile = get_profile(tutor_input)
     if tutor_input:
         if tutor_input in authorized_users:
             limit = authorized_users[tutor_input]
@@ -770,7 +803,7 @@ st.markdown(
 
 query = st.query_params
 show_admin = query.get("admin") == "1"
-tab_names = ["Mark papers", "My history", "How it works", "Class uploads"] + (["Admin"] if show_admin else [])
+tab_names = ["Mark papers", "My history", "How it works", "Class uploads", "My account"] + (["Admin"] if show_admin else [])
 tabs = st.tabs(tab_names)
 
 # ===========================================================================
@@ -901,7 +934,7 @@ with tabs[0]:
         else "Add at least one student paper." if n == 0
         else f"Ready to mark {n} paper{'s' if n != 1 else ''}."
     )
-    overnight_mode = bool(overnight and is_authorized and overnight.is_overnight_code(tutor_input))
+    overnight_mode = bool(overnight and is_authorized and profile["mode"] == "overnight")
     if overnight_mode and ready:
         hint = (f"Economy pack: papers are marked overnight. Queue them by {overnight.CUTOFF_TEXT}; "
                 f"reports are ready by {overnight.READY_TEXT} under \"Your overnight batches\" below.")
@@ -926,7 +959,9 @@ with tabs[0]:
                 job_id = overnight.queue_job(
                     tutor_input, uploaded_scheme,
                     [(lab, data) for lab, data, _m, _n in uploaded_files], max_score_input,
-                    settings={**current_settings(), "check_pages": any(m for _l, _d, m, _n in uploaded_files) and page_check_on()})
+                    settings={**current_settings(), "check_pages": any(m for _l, _d, m, _n in uploaded_files) and page_check_on(),
+                              "model": profile["model"]},
+                    model=profile["model"])
                 st.success(f"Queued {n} paper{'s' if n != 1 else ''} (batch #{job_id}). "
                            f"Reports will be ready by {overnight.READY_TEXT}. Papers are stored encrypted "
                            "and deleted once they are marked.")
@@ -995,7 +1030,7 @@ with tabs[0]:
             try:
                 score, feedback, tokens = grader_engine.grade_submission(
                     student_path, scheme_path, template_path, max_score_override=max_score_input,
-                    settings={**current_settings(), "check_pages": bool(multi) and pc_on}
+                    settings={**current_settings(), "check_pages": bool(multi) and pc_on, "model": profile["model"]}
                 )
                 name, total = parse_report_header(feedback)
                 note = ""
@@ -1167,8 +1202,13 @@ Credits are sold in packs of papers. {contact_line()} for current prices or a sc
 # ===========================================================================
 def local_time(d):
     """UTC from the database -> the teacher's local time (APP_TZ, default Sri Lanka)."""
-    if not d:
+    if d is None or (isinstance(d, float) and d != d) or d == "":
         return ""
+    if isinstance(d, str):
+        try:
+            d = pd.to_datetime(d).to_pydatetime()
+        except Exception:
+            return d
     try:
         from zoneinfo import ZoneInfo
         d = d.replace(tzinfo=ZoneInfo("UTC")).astimezone(ZoneInfo(os.environ.get("APP_TZ", "Asia/Colombo")))
@@ -1199,7 +1239,7 @@ with tabs[3]:
     st.markdown("### Class uploads")
     st.markdown('<p class="small">Students scan one QR code for the class, choose their name, enter their PIN and '
                 'upload photos of their pages. Their pages arrive grouped and in order. Papers are stored encrypted '
-                'and deleted once they are marked, or after 24 hours if they are not.</p>', unsafe_allow_html=True)
+                'and deleted once they are marked, or after the number of days shown below if they are not.</p>', unsafe_allow_html=True)
     db_ok = bool(class_uploads and db_utils and (getattr(db_utils, "BACKEND", "") != "sqlite" or os.environ.get("CLASS_UPLOADS_SQLITE") == "1"))
     if not is_authorized:
         st.info("Enter your tutor code in the side panel to set up a class.")
@@ -1208,7 +1248,7 @@ with tabs[3]:
     else:
         app_url = os.environ.get("APP_URL", "https://eskwela.streamlit.app").rstrip("/")
         try:
-            class_uploads.purge_old()
+            class_uploads.purge_old(hours=profile["keep_days"] * 24, owner=tutor_input)
         except Exception:
             pass
         with st.expander("Set up a new class", expanded=not class_uploads.list_classes(tutor_input)):
@@ -1267,7 +1307,8 @@ with tabs[3]:
             st.markdown(f"#### Papers received: {len(sent_ids)} of {len(people)} students")
             if missing:
                 st.caption("Not received yet: " + ", ".join(missing))
-            st.caption(f"Mark papers within {class_uploads.KEEP_HOURS} hours of receiving them. "
+            kd = profile["keep_days"]
+            st.caption(f"Mark papers within {kd} day{'s' if kd != 1 else ''} of receiving them. "
                        "Unmarked papers are deleted after that, to keep students' work private.")
             if subs:
                 st.dataframe(pd.DataFrame([{
@@ -1298,7 +1339,7 @@ with tabs[3]:
                 with open(sch, "wb") as fh:
                     fh.write(to_pdf_bytes(cscheme))
                 prog = st.progress(0.0, text="Starting…")
-                sett = {**current_settings(), "check_pages": page_check_on()}
+                sett = {**current_settings(), "check_pages": page_check_on(), "model": profile["model"]}
                 for i, r in enumerate(to_mark):
                     prog.progress(i / len(to_mark), text=f"Marking {r['name']} ({i + 1} of {len(to_mark)})…")
                     for other in waiting:
@@ -1368,10 +1409,49 @@ with tabs[3]:
 
 
 # ===========================================================================
+# TAB: MY ACCOUNT (what the Admin tab set for this code; the model is not shown)
+# ===========================================================================
+with tabs[4]:
+    if not (tutor_input and tutor_input in authorized_users):
+        st.info("Enter your tutor code in the side panel to see your account.")
+    else:
+        used_t, uploads_n = get_usage(tutor_input)
+        lim_t = authorized_users[tutor_input]
+        st.markdown(f"### {esc(profile['display_name'] or tutor_input)}")
+        k1, k2, k3 = st.columns(3)
+        k1.metric("Units in your pack", f"{lim_t / UNIT_TOKENS:,.1f}")
+        k2.metric("Units used", f"{used_t / UNIT_TOKENS:,.1f}")
+        k3.metric("Units left", f"{max(lim_t - used_t, 0) / UNIT_TOKENS:,.1f}")
+        st.progress(min(used_t / lim_t, 1.0) if lim_t else 1.0)
+        st.caption("1 unit is about one typical paper: reading your scheme, marking and writing the report. "
+                   "A single question uses part of a unit.")
+        kd = profile["keep_days"]
+        st.markdown(
+            f"- **Marking:** " + ("Overnight. Upload by 9 PM; reports are ready by 9 AM." if profile["mode"] == "overnight"
+                                  else "Instant. Papers are marked as soon as you click Mark.") + "\n"
+            f"- **Students' uploaded files (QR class uploads):** kept for {kd} day{'s' if kd != 1 else ''}, "
+            "then deleted if not marked. Marked papers are deleted straight away.\n"
+            f"- **Uploads so far:** {uploads_n:,}")
+        st.markdown("#### Your usage")
+        try:
+            hist = db_utils.get_tutor_history(tutor_input) if db_utils else None
+        except Exception:
+            hist = None
+        if hist is None or hist.empty:
+            st.caption("Nothing marked yet.")
+        else:
+            st.dataframe(pd.DataFrame({
+                "date": [local_time(t) for t in hist["timestamp"]],
+                "paper": hist["filename"],
+                "units used": (hist["tokens_used"].fillna(0) / UNIT_TOKENS).round(2),
+                "score": hist["score"]}), use_container_width=True, hide_index=True)
+        st.caption("Need more units or a different plan? " + contact_line())
+
+# ===========================================================================
 # TAB: ADMIN (only with ?admin=1)
 # ===========================================================================
 if show_admin:
-    with tabs[4]:
+    with tabs[5]:
         pw = st.text_input("Admin password", type="password")
         if pw and pw == os.environ.get("ADMIN_PASS"):
             st.info(f"Database: {DB_STATUS}")
@@ -1401,50 +1481,86 @@ if show_admin:
                     if st.button("Save app settings"):
                         db_utils.save_tutor_settings(APP_SETTINGS_KEY, {**cur_app, "page_check": bool(pc_new)})
                         st.success("Saved. Page check is " + ("on." if pc_new else "off."))
-                    st.markdown("#### Codes and limits")
-                    st.caption("Limits are in papers (about %s tokens each). Codes and limits set here override Secrets. "
-                               "Note: on the free host without a database, changes here are lost when the app restarts."
-                               % f"{AVG_TOKENS_PER_PAPER:,}")
-                    secret_q = get_secret_quotas(); ovs = get_overrides()
-                    rows = []
-                    for code in sorted(set(secret_q) | set(ovs)):
-                        ov = ovs.get(code, {})
-                        lim = ov.get("limit_tokens") or secret_q.get(code, 0)
-                        used, done = get_usage(code)
-                        rows.append({"code": code, "source": "admin" if ov.get("limit_tokens") else "secrets",
-                                     "limit (papers)": round(lim / AVG_TOKENS_PER_PAPER, 1),
-                                     "papers since reset": done, "tokens since reset": used,
-                                     "last reset": ov.get("reset_at") or "", "disabled": bool(ov.get("disabled"))})
-                    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-                    # A form, so the code and number are sent with the button press (no greyed-out first click)
-                    with st.form("admin_limits", clear_on_submit=False):
-                        a1, a2 = st.columns([2, 3])
-                        with a1:
-                            code = st.text_input("Code", placeholder="e.g. LEARNOVA (or a new code)")
-                            papers = st.number_input("Papers allowed", min_value=0, value=5, step=1)
-                        with a2:
-                            st.write("")
-                            b1, b2, b3 = st.columns(3)
-                            do_save = b1.form_submit_button("Save limit")
-                            do_reset = b2.form_submit_button("Reset usage")
-                            do_disable = b3.form_submit_button("Disable code")
-                    code = (code or "").strip()
-                    if (do_save or do_reset or do_disable) and not code:
-                        st.error("Type a code first.")
-                    elif do_save or do_reset or do_disable:
-                        try:
-                            if do_save:
-                                db_utils.admin_set_limit(code, int(papers) * AVG_TOKENS_PER_PAPER)
-                                msg = f"{code}: limit set to {int(papers)} papers."
-                            elif do_reset:
-                                db_utils.admin_reset_usage(code)
-                                msg = f"{code}: usage reset to 0."
-                            else:
-                                db_utils.admin_set_disabled(code, True)
-                                msg = f"{code} disabled."
-                            st.success(msg + " The table updates on the next refresh.")
-                        except Exception as e:
-                            st.error(f"Could not save: {e}")
+                    st.markdown("#### Users")
+                    st.caption(f"1 unit = {UNIT_TOKENS:,} AI tokens, about one typical paper. A single-question upload "
+                               "uses part of a unit. Users set here override Secrets.")
+                    secret_q, ovs = get_secret_quotas(), get_overrides()
+                    try:
+                        usage_all = db_utils.get_usage_all()
+                    except Exception:
+                        usage_all = {}
+                    codes = sorted(set(secret_q) | set(ovs))
+                    urows = []
+                    for code in codes:
+                        pr = get_profile(code)
+                        used, ups, last = usage_all.get(code, (0, 0, None))
+                        urows.append({"code": code, "name": pr["display_name"], "units allowed": pr["units"],
+                                      "units used": round(used / UNIT_TOKENS, 2),
+                                      "units left": round(max(pr["limit_tokens"] - used, 0) / UNIT_TOKENS, 2),
+                                      "uploads": ups, "last upload": local_time(last) if last else "",
+                                      "model": pr["model"], "marking": pr["mode"], "files kept (days)": pr["keep_days"],
+                                      "status": "disabled" if pr["disabled"] else "active"})
+                    if urows:
+                        st.dataframe(pd.DataFrame(urows), use_container_width=True, hide_index=True)
+                    if st.session_state.get("adm_pending"):
+                        st.session_state.adm_pick = st.session_state.pop("adm_pending")
+                    if st.session_state.get("adm_msg"):
+                        st.success(st.session_state.pop("adm_msg"))
+                    NEW = "+ Add a new user"
+                    if st.session_state.get("adm_pick") not in [NEW, *codes]:
+                        st.session_state.adm_pick = NEW
+                    pick = st.selectbox("Add or edit a user", [NEW, *codes], key="adm_pick")
+                    is_new = pick == NEW
+                    pr = get_profile("" if is_new else pick)
+                    if is_new:
+                        pr.update(units=10.0, model=RECOMMENDED_MODELS["economy"], keep_days=DEFAULT_KEEP_DAYS,
+                                  mode="instant", display_name="", disabled=False)
+                    model_ids = list(MODEL_CHOICES)
+                    with st.form(f"user_form_{pick}"):
+                        f1, f2 = st.columns(2)
+                        with f1:
+                            new_code = st.text_input("Code", value="" if is_new else pick, disabled=not is_new,
+                                                     placeholder="e.g. LEARNOVA")
+                            new_name = st.text_input("Name shown to the user", value=pr["display_name"],
+                                                     placeholder="e.g. Learnova Academy")
+                            new_units = st.number_input("Units allowed", min_value=0.0, step=1.0, value=float(pr["units"]))
+                            new_days = st.number_input("Days to keep students' uploaded files", min_value=1, max_value=14,
+                                                       step=1, value=int(pr["keep_days"]),
+                                                       help="For QR class uploads. Unmarked papers are deleted after this.")
+                        with f2:
+                            new_model = st.selectbox("Model", model_ids, format_func=MODEL_CHOICES.get,
+                                                     index=model_ids.index(pr["model"]) if pr["model"] in model_ids else 0)
+                            st.caption("Recommended: economy = Gemini 3.5 Flash-Lite; premium (accurate) = Gemini 3.1 Pro. "
+                                       "Gemini 3.1 Pro needs billing on the Gemini key. OpenAI models need OPENAI_API_KEY "
+                                       + ("(set)." if os.environ.get("OPENAI_API_KEY") else "(not set yet; Gemini is used instead)."))
+                            new_mode = st.radio("Marking", ["instant", "overnight"], horizontal=True,
+                                                index=1 if pr["mode"] == "overnight" else 0,
+                                                format_func={"instant": "Instant", "overnight": "Overnight batch"}.get)
+                            new_active = st.checkbox("Active", value=not pr["disabled"])
+                        s1, s2, _ = st.columns([1, 1, 2])
+                        do_save = s1.form_submit_button("Save user", type="primary")
+                        do_reset = s2.form_submit_button("Reset usage to 0", disabled=is_new)
+                    code = (new_code if is_new else pick).strip()
+                    if do_save or do_reset:
+                        if not re.fullmatch(r"[A-Za-z0-9_-]{2,50}", code or ""):
+                            st.error("Codes are 2 to 50 letters, numbers, - or _.")
+                        elif is_new and code in codes:
+                            st.error(f"{code} already exists. Choose it from the list to edit it.")
+                        else:
+                            try:
+                                if do_save:
+                                    db_utils.admin_save_user(code, round(new_units * UNIT_TOKENS), new_model, new_days,
+                                                             new_mode, new_name, disabled=not new_active)
+                                    st.session_state.adm_msg = f"Saved {code}."
+                                else:
+                                    db_utils.admin_reset_usage(code)
+                                    st.session_state.adm_msg = f"{code}: usage reset to 0."
+                                st.session_state.adm_pending = code
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Could not save: {e}")
+                    if new_mode == "overnight" and not (overnight and overnight.enabled()):
+                        st.warning("Overnight marking isn't running yet: its scheduled job and secrets are not set up on GitHub.")
                 except Exception as e:
                     st.error(f"Database error: {e}")
         elif pw:

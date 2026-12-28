@@ -18,11 +18,12 @@ LAST_MODEL_USED = None
 _RETRYABLE = ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "500", "INTERNAL", "overloaded", "high demand")
 
 
-def _generate(client, contents):
+def _generate(client, contents, model=None):
     """Call Gemini with retries on temporary errors, then fall back to cheaper models."""
     global LAST_MODEL_USED
     import sys
-    models = [os.environ.get("GEMINI_MODEL", MODEL_NAME)] + [m for m in FALLBACK_MODELS if m != MODEL_NAME]
+    first = model or os.environ.get("GEMINI_MODEL", MODEL_NAME)
+    models = [first] + [m for m in FALLBACK_MODELS if m != first]
     last_err = None
     for model in models:
         for attempt, wait in enumerate((0, 5, 15)):
@@ -291,19 +292,56 @@ def build_prompt(max_score_override=0, has_style=False, settings=None):
     return prompt
 
 
+def _grade_openai(model, paths, prompt):
+    """Same marking request through OpenAI (Responses API, PDFs sent inline). Needs OPENAI_API_KEY."""
+    import base64
+    from openai import OpenAI
+    oc = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
+    names = ["student_paper.pdf", "marking_scheme.pdf", "style_guide.pdf"]
+    content = []
+    for name, p in zip(names, paths):
+        with open(p, "rb") as fh:
+            b64 = base64.b64encode(fh.read()).decode()
+        content.append({"type": "input_file", "filename": name, "file_data": f"data:application/pdf;base64,{b64}"})
+    content.append({"type": "input_text", "text": prompt})
+    last = None
+    for wait in (0, 5, 15):
+        if wait:
+            time.sleep(wait)
+        try:
+            resp = oc.responses.create(model=model, input=[{"role": "user", "content": content}])
+            usage = getattr(resp, "usage", None)
+            return resp.output_text or "", int(getattr(usage, "total_tokens", 0) or 0)
+        except Exception as e:
+            last = e
+            if not any(k in str(e) for k in ("429", "500", "503", "overloaded", "rate")):
+                raise
+    raise RuntimeError("OpenAI is busy right now. Please try again in a few minutes.") from last
+
+
 def grade_submission(student_file_path, scheme_file_path, report_template_path=None, max_score_override=0, settings=None):
-    # 1. MODEL SELECTION
-    #model = genai.GenerativeModel("gemini-2.5-pro")
+    # Model comes from the tutor's profile (Admin tab); default is GEMINI_MODEL
+    model = (settings or {}).get("model") or None
+    paths = [student_file_path, scheme_file_path] + ([report_template_path] if report_template_path else [])
+    if model and model.startswith("gpt-"):
+        if os.environ.get("OPENAI_API_KEY"):
+            prompt = build_prompt(max_score_override, has_style=bool(report_template_path), settings=settings)
+            text, tokens = _grade_openai(model, paths, prompt)
+            global LAST_MODEL_USED
+            LAST_MODEL_USED = model
+            return parse_model_output(text, tokens, max_score_override, settings=settings)
+        import sys
+        print(f"[grader] {model} chosen but OPENAI_API_KEY is not set; using Gemini instead", file=sys.stderr, flush=True)
+        model = None
     client = _ensure_configured()
 
-    # 2. Papers: student script, marking scheme, optional style sample
-    paths = [student_file_path, scheme_file_path] + ([report_template_path] if report_template_path else [])
+    # Papers: student script, marking scheme, optional style sample
     parts, uploaded = _pdf_parts(paths)
     prompt = build_prompt(max_score_override, has_style=bool(report_template_path), settings=settings)
 
     # 4. Generate
     try:
-        response = _generate(client, parts + [prompt])
+        response = _generate(client, parts + [prompt], model=model)
     finally:
         # Privacy: remove any uploaded papers from Gemini's file store right away
         for f in uploaded:

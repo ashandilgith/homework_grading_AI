@@ -22,7 +22,7 @@ import db_utils
 MAX_PIN_FAILS = 5          # per student, then locked for LOCK_MINUTES
 LOCK_MINUTES = 15
 KEEP_HOURS = int(os.environ.get("CLASS_KEEP_HOURS", "24"))   # unmarked papers are deleted after this many hours
-EXPIRED_NOTE = "Deleted unmarked after 24 hours - ask the student to send it again"
+EXPIRED_NOTE = "Deleted unmarked after the time limit - ask the student to send it again"
 
 _md = sa.MetaData()
 classes = sa.Table(
@@ -240,13 +240,16 @@ def save_result(token, submission_id, score, total, feedback, flags, ok=True):
                           flags=json.dumps(flags), marked_at=_now(), paper_enc=None if ok else submissions.c.paper_enc))
 
 
-def purge_old(hours=None):
-    """Deletes the paper of any submission not marked within KEEP_HOURS (status -> expired).
-    The same rule runs daily from GitHub Actions (.github/workflows/cleanup.yml)."""
+def purge_old(hours=None, owner=None):
+    """Deletes the paper of any submission not marked within `hours` (default KEEP_HOURS); status -> expired.
+    With `owner`, only that tutor code's classes. The same rule runs daily from GitHub Actions
+    (.github/workflows/cleanup.yml), using each code's keep_days from the Admin tab."""
     cutoff = _now() - dt.timedelta(hours=hours or KEEP_HOURS)
+    cond = (submissions.c.created_at < cutoff) & (submissions.c.paper_enc.isnot(None))
+    if owner:
+        cond = cond & submissions.c.class_token.in_(sa.select(classes.c.token).where(classes.c.owner == owner))
     with _engine().begin() as c:
-        c.execute(submissions.update().where((submissions.c.created_at < cutoff) & (submissions.c.paper_enc.isnot(None)))
-                  .values(paper_enc=None, status="expired", flags=json.dumps([EXPIRED_NOTE])))
+        c.execute(submissions.update().where(cond).values(paper_enc=None, status="expired", flags=json.dumps([EXPIRED_NOTE])))
 
 
 def name_matches(expected, found):

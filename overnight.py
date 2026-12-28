@@ -92,8 +92,10 @@ def is_overnight_code(code):
 
 
 # ---------- app side ----------
-def queue_job(username, scheme_bytes, paper_list, max_override=0, settings=None):
-    """paper_list: [(filename, bytes)]. Returns the job id."""
+def queue_job(username, scheme_bytes, paper_list, max_override=0, settings=None, model=None):
+    """paper_list: [(filename, bytes)]. Returns the job id. The overnight batch runs on Gemini only."""
+    if not model or not str(model).startswith("gemini"):
+        model = OVERNIGHT_MODEL
     eng = _engine()
     salt = os.urandom(16).hex()
     f = _fernet(salt)
@@ -101,7 +103,7 @@ def queue_job(username, scheme_bytes, paper_list, max_override=0, settings=None)
         res = c.execute(jobs.insert().values(
             username=username, created_at=_now(), status="queued", max_override=int(max_override or 0),
             settings=json.dumps(settings or {}),
-            scheme_enc=f.encrypt(scheme_bytes), salt=salt, model=OVERNIGHT_MODEL, n_papers=len(paper_list)))
+            scheme_enc=f.encrypt(scheme_bytes), salt=salt, model=model, n_papers=len(paper_list)))
         job_id = res.inserted_primary_key[0]
         c.execute(papers.insert(), [
             {"job_id": job_id, "filename": name, "paper_enc": f.encrypt(data), "status": "queued"}

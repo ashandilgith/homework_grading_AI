@@ -45,6 +45,9 @@ _ADMIN_SCHEMA = """CREATE TABLE IF NOT EXISTS tutor_admin (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );"""
 
+_PROFILE_COLS = [("display_name", "VARCHAR(120)"), ("model", "VARCHAR(80)"), ("keep_days", "INT"),
+                 ("mode", "VARCHAR(20)"), ("created_at", "TIMESTAMP")]
+
 _SETTINGS_SCHEMA = """CREATE TABLE IF NOT EXISTS tutor_settings (
     username VARCHAR(50) PRIMARY KEY,
     settings TEXT,
@@ -111,6 +114,19 @@ def init_connection_pool():
         c.execute(sqlalchemy.text(_SETTINGS_SCHEMA))
         c.execute(sqlalchemy.text(_ADMIN_SCHEMA))
         c.commit()
+    # Profile fields added 28 Dec 2026 (each in its own step so an existing column never blocks the rest)
+    for col, typ in _PROFILE_COLS:
+        try:
+            with pool.connect() as c:
+                if BACKEND == "sqlite":
+                    have = [r[1] for r in c.execute(sqlalchemy.text("PRAGMA table_info(tutor_admin)"))]
+                    if col not in have:
+                        c.execute(sqlalchemy.text(f"ALTER TABLE tutor_admin ADD COLUMN {col} {typ}"))
+                else:
+                    c.execute(sqlalchemy.text(f"ALTER TABLE tutor_admin ADD COLUMN IF NOT EXISTS {col} {typ}"))
+                c.commit()
+        except Exception:
+            pass
     return pool
 
 
@@ -148,11 +164,41 @@ def get_tutor_usage(username):
 
 
 def get_admin_overrides():
-    """{code: {limit_tokens, reset_at, disabled, note}} set from the Admin tab."""
+    """{code: {limit_tokens, reset_at, disabled, note, display_name, model, keep_days, mode}} set from the Admin tab."""
     with init_connection_pool().connect() as c:
         rows = c.execute(sqlalchemy.text(
-            "SELECT username, limit_tokens, reset_at, disabled, note FROM tutor_admin")).fetchall()
-    return {r[0]: {"limit_tokens": r[1], "reset_at": r[2], "disabled": bool(r[3]), "note": r[4]} for r in rows}
+            "SELECT username, limit_tokens, reset_at, disabled, note, display_name, model, keep_days, mode "
+            "FROM tutor_admin")).fetchall()
+    return {r[0]: {"limit_tokens": r[1], "reset_at": r[2], "disabled": bool(r[3]), "note": r[4],
+                   "display_name": r[5], "model": r[6], "keep_days": r[7], "mode": r[8]} for r in rows}
+
+
+def admin_save_user(username, limit_tokens, model, keep_days, mode, display_name="", disabled=False):
+    """Creates or updates a tutor code's profile from the Admin tab."""
+    import datetime
+    fields = dict(limit_tokens=int(limit_tokens), model=model, keep_days=int(keep_days), mode=mode,
+                  display_name=(display_name or "").strip()[:120], disabled=1 if disabled else 0)
+    with init_connection_pool().connect() as c:
+        exists = c.execute(sqlalchemy.text("SELECT 1 FROM tutor_admin WHERE username = :u"), {"u": username}).fetchone()
+    if not exists:
+        fields["created_at"] = datetime.datetime.utcnow()
+    _upsert_admin(username, **fields)
+
+
+def get_usage_all():
+    """{code: (tokens since its last reset, uploads since reset, last upload time)} for every code."""
+    ov = get_admin_overrides()
+    out = {}
+    with init_connection_pool().connect() as c:
+        rows = c.execute(sqlalchemy.text(
+            "SELECT username, tokens_used, timestamp FROM grading_logs")).fetchall()
+    for u, tok, ts in rows:
+        since = (ov.get(u) or {}).get("reset_at")
+        if since and ts and ts < since:
+            continue
+        t, n, last = out.get(u, (0, 0, None))
+        out[u] = (t + int(tok or 0), n + 1, max(last, ts) if last and ts else (ts or last))
+    return out
 
 
 def _upsert_admin(username, **fields):

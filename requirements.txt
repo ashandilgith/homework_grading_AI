@@ -12,3 +12,4 @@ fpdf
 cryptography
 pypdf
 qrcode[pil]
+openai>=1.66
