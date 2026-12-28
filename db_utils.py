@@ -84,9 +84,19 @@ def init_connection_pool():
         url = url.split("?")[0]  # drop ?sslmode=require (pg8000 takes SSL via connect_args)
         import ssl
         local = any(h in url for h in ("@localhost", "@127.0.0.1"))
+        ctx = ssl.create_default_context()
+        if "supabase" in url or os.environ.get("DB_SSL_NO_VERIFY") == "1":
+            # Supabase's pooler presents its own CA, not in the default trust store.
+            # The connection is still encrypted; set DB_SSL_CA to a CA file to verify it.
+            ca = os.environ.get("DB_SSL_CA")
+            if ca and os.path.exists(ca):
+                ctx = ssl.create_default_context(cafile=ca)
+            else:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
         pool = sqlalchemy.create_engine(
             url, pool_pre_ping=True,
-            connect_args={} if local else {"ssl_context": ssl.create_default_context()})
+            connect_args={} if local else {"ssl_context": ctx})
         BACKEND = "postgres"
     elif os.environ.get("INSTANCE_CONNECTION_NAME"):
         pool = _cloud_sql_engine()
