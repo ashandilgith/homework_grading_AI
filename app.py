@@ -621,6 +621,12 @@ def page_check_on():
     return bool(app_settings().get("page_check", True))
 
 
+def student_uploads_on():
+    """Student QR uploads are OFF by default (Google's Gemini terms: the app must not be used by people under 18).
+    Admin can switch them back on."""
+    return bool(app_settings().get("student_uploads", False))
+
+
 def current_settings():
     ss = st.session_state
     return {"spelling": ss.get("set_spelling", "scheme"), "spelling_penalty": ss.get("set_penalty", 1),
@@ -649,6 +655,9 @@ def render_student_upload(token):
                 unsafe_allow_html=True)
     if not (class_uploads and db_utils and (getattr(db_utils, "BACKEND", "") != "sqlite" or os.environ.get("CLASS_UPLOADS_SQLITE") == "1")):
         st.error("Class uploads aren't available right now. Please send your paper to your teacher.")
+        return
+    if not student_uploads_on():
+        st.info("Class uploads are closed. Please hand your paper to your teacher.")
         return
     try:
         cls = class_uploads.get_class(token)
@@ -1242,7 +1251,10 @@ with tabs[3]:
                 'upload photos of their pages. Their pages arrive grouped and in order. Papers are stored encrypted '
                 'and deleted once they are marked, or after the number of days shown below if they are not.</p>', unsafe_allow_html=True)
     db_ok = bool(class_uploads and db_utils and (getattr(db_utils, "BACKEND", "") != "sqlite" or os.environ.get("CLASS_UPLOADS_SQLITE") == "1"))
-    if not is_authorized:
+    if not student_uploads_on():
+        st.info("Class uploads by QR code are paused for now. Please photograph your students' papers yourself "
+                "and upload them in Mark papers (use \"Papers with several photos\" for multi-page papers).")
+    elif not is_authorized:
         st.info("Enter your tutor code in the side panel to set up a class.")
     elif not db_ok:
         st.warning("Class uploads need the online database, which isn't connected right now. " + contact_line())
@@ -1479,9 +1491,16 @@ if show_admin:
                                               "student sends pages through a class QR link, the AI works out the right "
                                               "page order, reads upside-down pages and notes missing or unreadable pages. "
                                               "Turn off to mark pages exactly in the order uploaded.")
+                    su_new = st.checkbox("Student uploads by QR code (Class uploads tab)",
+                                         value=bool(cur_app.get("student_uploads", False)),
+                                         help="Off by default: Google's Gemini terms say the app must not be used by "
+                                              "people under 18, and students uploading from their phones would be. "
+                                              "When off, teachers upload papers themselves.")
                     if st.button("Save app settings"):
-                        db_utils.save_tutor_settings(APP_SETTINGS_KEY, {**cur_app, "page_check": bool(pc_new)})
-                        st.success("Saved. Page check is " + ("on." if pc_new else "off."))
+                        db_utils.save_tutor_settings(APP_SETTINGS_KEY, {**cur_app, "page_check": bool(pc_new),
+                                                                        "student_uploads": bool(su_new)})
+                        st.success("Saved. Page check is " + ("on" if pc_new else "off") + "; student QR uploads are "
+                                   + ("on." if su_new else "off."))
                     st.markdown("#### Users")
                     st.caption(f"1 unit = {UNIT_TOKENS:,} AI tokens, about one typical paper. A single-question upload "
                                "uses part of a unit. Users set here override Secrets.")
