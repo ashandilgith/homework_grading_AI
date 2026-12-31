@@ -5,6 +5,7 @@ import re
 import tempfile
 import zipfile
 from datetime import datetime
+import datetime as _dt
 
 import pandas as pd
 import streamlit as st
@@ -252,11 +253,49 @@ def get_overrides():
         return {}
 
 
+SL_OFFSET = _dt.timedelta(hours=5, minutes=30)   # Sri Lanka time, for demo end dates
+
+
+def _as_utc_naive(t):
+    if isinstance(t, str):
+        t = _dt.datetime.fromisoformat(t)
+    if getattr(t, "tzinfo", None):
+        t = t.replace(tzinfo=None) - (t.utcoffset() or _dt.timedelta(0))
+    return t
+
+
+def sl_day(t):
+    """The Sri Lanka calendar day of a stored UTC time."""
+    return (_as_utc_naive(t) + SL_OFFSET).date()
+
+
+def sl_date(t):
+    try:
+        return f"{sl_day(t):%d %b %Y}"
+    except Exception:
+        return str(t)
+
+
+def code_expired(ov):
+    """True when a code's 'Active until' date (stored in UTC) has passed."""
+    until = (ov or {}).get("active_until")
+    if not until:
+        return False
+    if isinstance(until, str):
+        try:
+            until = _dt.datetime.fromisoformat(until)
+        except ValueError:
+            return False
+    if getattr(until, "tzinfo", None):
+        until = until.replace(tzinfo=None) - (until.utcoffset() or _dt.timedelta(0))
+    return _dt.datetime.utcnow() > until
+
+
 def get_authorized_users():
     """Codes from Secrets, plus codes and limits set in the Admin tab (Admin wins)."""
     users = get_secret_quotas()
     for code, ov in get_overrides().items():
-        if ov.get("disabled"):
+        if ov.get("disabled") or code_expired(ov):
             users.pop(code, None)
         elif ov.get("limit_tokens"):
             users[code] = int(ov["limit_tokens"])
@@ -291,6 +330,8 @@ def get_profile(code):
         "keep_days": int(ov.get("keep_days") or DEFAULT_KEEP_DAYS),
         "mode": ov.get("mode") or ("overnight" if env_overnight else "instant"),
         "disabled": bool(ov.get("disabled")),
+        "active_until": ov.get("active_until"),
+        "expired": code_expired(ov),
         "in_admin": bool(ov),
     }
 
@@ -773,7 +814,11 @@ with st.sidebar:
                 else:
                     st.caption("Code accepted. Units and usage are in the My account tab.")
         else:
-            st.error("We couldn't find that tutor code.")
+            st.markdown(
+                "<div style='background:#b42318;color:#fff;font-weight:700;font-size:1.05rem;line-height:1.35;"
+                "padding:12px 14px;border-radius:8px;margin:4px 0 8px'>Tutor code not active<br>"
+                "<span style='font-weight:500;font-size:0.95rem'>(contact admin to create or renew)</span></div>",
+                unsafe_allow_html=True)
 
     st.markdown("---")
     st.markdown("**Need a code or more units?**")
@@ -1519,7 +1564,8 @@ if show_admin:
                                       "units left": round(max(pr["limit_tokens"] - used, 0) / UNIT_TOKENS, 2),
                                       "uploads": ups, "last upload": local_time(last) if last else "",
                                       "model": pr["model"], "marking": pr["mode"], "files kept (days)": pr["keep_days"],
-                                      "status": "disabled" if pr["disabled"] else "active"})
+                                      "active until": sl_date(pr["active_until"]) if pr["active_until"] else "",
+                                      "status": "disabled" if pr["disabled"] else ("expired" if pr["expired"] else "active")})
                     if urows:
                         st.dataframe(pd.DataFrame(urows), use_container_width=True, hide_index=True)
                     if st.session_state.get("adm_pending"):
@@ -1566,6 +1612,13 @@ if show_admin:
                                                 index=1 if pr["mode"] == "overnight" else 0,
                                                 format_func={"instant": "Instant", "overnight": "Overnight batch"}.get)
                             new_active = st.checkbox("Active", value=not pr["disabled"])
+                            cur_until = pr.get("active_until")
+                            new_limited = st.checkbox("Demo: active for a limited time", value=bool(cur_until),
+                                                      help="The code stops working at the end of the chosen day "
+                                                           "(Sri Lanka time). Untick for no end date.")
+                            default_day = (sl_day(cur_until) if cur_until
+                                           else (_dt.datetime.utcnow() + SL_OFFSET).date() + _dt.timedelta(days=3))
+                            new_until_day = st.date_input("Active until (end of day, Sri Lanka time)", value=default_day)
                         s1, s2, _ = st.columns([1, 1, 2])
                         do_save = s1.form_submit_button("Save user", type="primary")
                         do_reset = s2.form_submit_button("Reset usage to 0", disabled=is_new)
@@ -1581,8 +1634,11 @@ if show_admin:
                                     want = round(new_units * UNIT_TOKENS)
                                     print(f"[admin] save {code}: units={new_units} model={new_model} days={new_days} "
                                           f"mode={new_mode} active={new_active}", flush=True)
+                                    until_utc = (_dt.datetime.combine(new_until_day, _dt.time(23, 59, 59)) - SL_OFFSET
+                                                 if new_limited else None)
                                     db_utils.admin_save_user(code, want, new_model, new_days,
-                                                             new_mode, new_name, disabled=not new_active)
+                                                             new_mode, new_name, disabled=not new_active,
+                                                             active_until=until_utc)
                                     got = (db_utils.get_admin_overrides().get(code) or {})
                                     if int(got.get("limit_tokens") or -1) != want or got.get("model") != new_model \
                                             or int(got.get("keep_days") or 0) != int(new_days) or got.get("mode") != new_mode:
@@ -1593,7 +1649,10 @@ if show_admin:
                                     else:
                                         print(f"[admin] save {code} confirmed", flush=True)
                                         st.session_state.adm_msg = (f"Saved {code}: {new_units:g} units, {new_days} day(s), "
-                                                                    f"{new_mode}. The user sees this on their next page load.")
+                                                                    f"{new_mode}"
+                                                                    + (f", active until {new_until_day:%d %b %Y} (end of day, SL)"
+                                                                       if new_limited else "")
+                                                                    + ". The user sees this on their next page load.")
                                 else:
                                     db_utils.admin_reset_usage(code)
                                     st.session_state.adm_msg = f"{code}: usage reset to 0."

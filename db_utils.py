@@ -46,7 +46,8 @@ _ADMIN_SCHEMA = """CREATE TABLE IF NOT EXISTS tutor_admin (
 );"""
 
 _PROFILE_COLS = [("display_name", "VARCHAR(120)"), ("model", "VARCHAR(80)"), ("keep_days", "INT"),
-                 ("mode", "VARCHAR(20)"), ("created_at", "TIMESTAMP")]
+                 ("mode", "VARCHAR(20)"), ("created_at", "TIMESTAMP"),
+                 ("active_until", "TIMESTAMP")]
 
 _SETTINGS_SCHEMA = """CREATE TABLE IF NOT EXISTS tutor_settings (
     username VARCHAR(50) PRIMARY KEY,
@@ -167,18 +168,22 @@ def get_admin_overrides():
     """{code: {limit_tokens, reset_at, disabled, note, display_name, model, keep_days, mode}} set from the Admin tab."""
     with init_connection_pool().connect() as c:
         rows = c.execute(sqlalchemy.text(
-            "SELECT username, limit_tokens, reset_at, disabled, note, display_name, model, keep_days, mode, updated_at "
-            "FROM tutor_admin")).fetchall()
+            "SELECT username, limit_tokens, reset_at, disabled, note, display_name, model, keep_days, mode, updated_at, "
+            "active_until FROM tutor_admin")).fetchall()
     return {r[0]: {"limit_tokens": r[1], "reset_at": r[2], "disabled": bool(r[3]), "note": r[4],
-                   "display_name": r[5], "model": r[6], "keep_days": r[7], "mode": r[8], "updated_at": r[9]}
+                   "display_name": r[5], "model": r[6], "keep_days": r[7], "mode": r[8], "updated_at": r[9],
+                   "active_until": r[10]}
             for r in rows}
 
 
-def admin_save_user(username, limit_tokens, model, keep_days, mode, display_name="", disabled=False):
-    """Creates or updates a tutor code's profile from the Admin tab."""
+def admin_save_user(username, limit_tokens, model, keep_days, mode, display_name="", disabled=False,
+                    active_until=None):
+    """Creates or updates a tutor code's profile from the Admin tab.
+    active_until: a UTC datetime after which the code stops working (demo codes), or None for no end date."""
     import datetime
     fields = dict(limit_tokens=int(limit_tokens), model=model, keep_days=int(keep_days), mode=mode,
-                  display_name=(display_name or "").strip()[:120], disabled=1 if disabled else 0)
+                  display_name=(display_name or "").strip()[:120], disabled=1 if disabled else 0,
+                  active_until=active_until)
     with init_connection_pool().connect() as c:
         exists = c.execute(sqlalchemy.text("SELECT 1 FROM tutor_admin WHERE username = :u"), {"u": username}).fetchone()
     if not exists:
